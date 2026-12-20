@@ -1,0 +1,77 @@
+# Two-subnet Linux router lab.
+#
+#   host-a 10.1.7.2 ──subnet1 10.1.7.0/26── 10.1.7.1 [os-router] 10.1.7.65 ──subnet2 10.1.7.64/27── 10.1.7.66 host-b
+#
+# Addressing follows the VLSM plan for block 10.1.7.0/24 (Section A, Group 7):
+# subnet1 /26 for host A, subnet2 /27 for host B. Docker reserves one address
+# per network for its bridge gateway; it is the last usable address of each
+# subnet (.62 and .94) and nothing in the lab uses it.
+# The hosts' static routes send cross-subnet traffic through os-router, never
+# through the Docker bridge.
+
+name: p6
+
+x-node: &node
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: p6-mini-internet:latest
+  init: true
+  working_dir: /app
+  volumes:
+    - ..:/app
+  environment:
+    PYTHONPATH: /app
+    TZ: ${TZ:-UTC}
+
+services:
+  os-router:
+    <<: *node
+    container_name: p6-os-router
+    hostname: os-router
+    cap_add: [NET_ADMIN, NET_RAW]
+    sysctls:
+      - net.ipv4.ip_forward=1
+    volumes:
+      - ..:/app
+      - ../captures:/captures
+    networks:
+      subnet1:
+        ipv4_address: 10.1.7.1
+      subnet2:
+        ipv4_address: 10.1.7.65
+    command: ["tail", "-f", "/dev/null"]
+
+  host-a:
+    <<: *node
+    container_name: p6-host-a
+    hostname: host-a
+    cap_add: [NET_ADMIN, NET_RAW]
+    depends_on: [os-router]
+    networks:
+      subnet1:
+        ipv4_address: 10.1.7.2
+    command: ["sh", "-c", "ip route replace 10.1.7.64/27 via 10.1.7.1 && exec tail -f /dev/null"]
+
+  host-b:
+    <<: *node
+    container_name: p6-host-b
+    hostname: host-b
+    cap_add: [NET_ADMIN, NET_RAW]
+    depends_on: [os-router]
+    networks:
+      subnet2:
+        ipv4_address: 10.1.7.66
+    command: ["sh", "-c", "ip route replace 10.1.7.0/26 via 10.1.7.65 && exec tail -f /dev/null"]
+
+networks:
+  subnet1:
+    ipam:
+      config:
+        - subnet: 10.1.7.0/26
+          gateway: 10.1.7.62
+  subnet2:
+    ipam:
+      config:
+        - subnet: 10.1.7.64/27
+          gateway: 10.1.7.94
