@@ -186,8 +186,14 @@ equal `34 + PayloadLen`; anything shorter or longer is rejected.
 | `0x03` | DV | router to neighbours | `origin`, `vector {prefix: cost}`, `trigger` |
 | `0x04` | DATA | endpoint, forwarded by routers | `msg`, `seq`, `sent_ts`, `trace [router ids]`, optional `probe` |
 | `0x05` | ACK | receiver to sender (routed); router to controller | `ack_for`, `fwd_path`, `rx_ttl`, `one_way_ms`, `trace`; or `ctrl_ack`, `router`, `applied` |
-| `0x06` | TRACE_TTL_EXCEEDED | router to source of an expired DATA packet | `router`, `router_vip`, `probe`, `trace` |
+| `0x06` | TRACE_TTL_EXCEEDED | router to source of an expired DATA packet | `router`, `router_vip`, `dst`, `ack_for`, `probe`, `trace` |
 | `0x07` | CTRL_LINK_STATE | operator tool to both ends of a link | `a`, `b`, `state` (`up` or `down`), `event_id`, `t0` |
+| `0x08` | DEST_UNREACHABLE | router to source of an undeliverable DATA packet | as `0x06`, plus `code` and `reason` |
+
+`DEST_UNREACHABLE` codes: **0** no route (no prefix in the table covers the
+destination), **1** no such host (the prefix is local, but no endpoint has that
+address). As in ICMP, only DATA can cause an error message; errors and ACKs
+never do, so errors cannot multiply.
 
 ### 5.3 Order of messages
 
@@ -252,7 +258,8 @@ stateDiagram-v2
 | Unknown message type | any receiver | `BadType`: dropped, logged |
 | Signed but nonsensical payload | router | dropped, logged; router keeps running |
 | TTL reaches 0 | router | `TRACE_TTL_EXCEEDED` sent to the source |
-| No route, or unknown host on a local prefix | router | dropped and logged (a `DEST_UNREACHABLE` message with codes is on the roadmap) |
+| No prefix covers the destination | router | `DEST_UNREACHABLE` code 0 sent to the source |
+| Unknown host on a local prefix | router | `DEST_UNREACHABLE` code 1 sent to the source |
 
 ## 6. Routing
 
@@ -265,6 +272,8 @@ stateDiagram-v2
   newer LSA replaces an older one; an older one is answered with the newer copy.
 - When an adjacency comes up, the two routers exchange their whole LSDB.
 - Own LSAs are refreshed every 5 s; LSAs not refreshed for 20 s are aged out.
+- A router that receives a newer copy of its own LSA (left over from before a
+  restart, or replayed) outranks it with a higher sequence number, as OSPF does.
 - Dijkstra runs whenever the LSDB changes. A link is used only if both ends
   report it (two-way check). Ties break on router id, so results are repeatable.
 
@@ -274,7 +283,8 @@ stateDiagram-v2
   `D(x, y) = min over neighbours v of c(x, v) + D(v, y)`.
 - Vectors are sent every 2 s and immediately after any table change
   (triggered updates).
-- Infinity is 16. With `--poisoned-reverse`, a router advertises infinity to
+- Infinity is 16 in the lab and 64 in generated topologies, where real path
+  costs can exceed 16. With `--poisoned-reverse`, a router advertises infinity to
   the neighbour it uses as next hop for that prefix.
 - `scripts/run_count_to_infinity.sh` cuts both cross links and shows the costs
   counting up (6, 8, 9, 11, 13, 15, then withdrawn) with and without
@@ -291,8 +301,11 @@ ROUTE_UPDATE event=link-down-R3-R6-78e3de convergence_ms=5.3 cause=[LSA R3 seq=.
 ```
 
 `convergence_ms` is the time from the event to that router's table change. The
-largest value over all routers is the network-wide convergence time. In the
-lab, link state reconverges in about 5 ms and distance vector in about 190 ms.
+largest value over all routers is the network-wide convergence time. After a
+restore command the event is the command itself, so the time includes waiting for
+the next HELLO (up to 1 s); the experiments report that detection time separately. In the
+lab, after the R3-R6 cut, link state reconverges in 3 to 6 ms and distance
+vector in 19 to 47 ms (three runs each, no added loss).
 
 ## 7. Forwarding
 
@@ -448,7 +461,9 @@ docker compose -f docker/docker-compose.yml down
 ```
 
 Router options: `--node`, `--config`, `--mode ls|dv`, `--poisoned-reverse`,
-`--state-dir` (writes `<node>.routes.txt` on every table change). Without
+`--state-dir` (writes `<node>.routes.txt` on every table change and
+`<node>.events.jsonl`, a machine-readable record described in
+`router/events.py`). `SIGUSR1` makes a router add its counters to that record. Without
 Docker, `--config config/topology.local.json` runs everything on 127.0.0.1.
 
 ## 13. Wireshark
@@ -475,7 +490,7 @@ Docker, `--config config/topology.local.json` runs everything on 127.0.0.1.
 ## 14. Testing
 
 ```bash
-python3 -m unittest discover -s tests -t .     # 33 tests, about 0.1 s
+python3 -m unittest discover -s tests -t .     # 51 tests, about 10 s
 ```
 
 - `tests/test_protocol.py`: header layout and size, round trips, RFC 1071
@@ -485,25 +500,71 @@ python3 -m unittest discover -s tests -t .     # 33 tests, about 0.1 s
 - `tests/test_robustness.py`: drives a real router object with random bytes,
   mutated frames and correctly signed frames carrying nonsense, for both
   routing modes, and checks that nothing reaches the routing state.
+- `tests/test_routing.py`: whole networks of 8 to 32 real router objects joined by
+  an in-memory wire. Both algorithms must reach the Floyd-Warshall costs at start,
+  after a cut, after a restore and after a partition; count-to-infinity must appear
+  without poisoned reverse and vanish with it; plus `DEST_UNREACHABLE`, TTL expiry,
+  LSA sequence handling and the forwarding table.
 - `scripts/run_mvp_demo.sh` is the end-to-end test.
 
 ## 15. Experiments
 
-Loss and delay are added with `tc netem` on the router. It shapes egress only,
-so apply it to both interfaces for symmetric impairment:
-
 ```bash
-KEEP_UP=1 ./scripts/run_mvp_demo.sh
-docker compose -f docker/docker-compose.yml exec os-router tc qdisc add dev eth0 root netem loss 5% delay 20ms
-docker compose -f docker/docker-compose.yml exec os-router tc qdisc add dev eth1 root netem loss 5% delay 20ms
-docker compose -f docker/docker-compose.yml exec -T host-a python3 endpoints/sender.py --send x --count 200 --interval 0.05 --retries 0
-docker compose -f docker/docker-compose.yml exec os-router tc qdisc del dev eth0 root
-docker compose -f docker/docker-compose.yml exec os-router tc qdisc del dev eth1 root
+python3 experiments/run.py scaling    # M1, M2, E3: 8, 16, 32, 64 routers on this machine, no Docker
+python3 experiments/run.py loss       # M1 at 0, 5, 10% loss between the subnets (Docker)
+python3 experiments/run.py latency    # M3 at 0, 5, 10% loss and 0, 20 ms delay (Docker)
+
+python3 -m venv .venv && .venv/bin/pip install -r requirements-plots.txt
+.venv/bin/python experiments/plot.py  # results/figures/*.png and results/summary.md
 ```
 
-Data sources already in place: `ROUTE_UPDATE ... convergence_ms` lines for
-convergence time, `STATS` lines (messages and bytes per type, every 10 s) for
-control overhead, and the sender's `SUMMARY` line for delivery ratio and RTT.
+Every condition runs three times. Results are appended to `results/*.csv`, and a
+stopped experiment continues where it left off (`--fresh` starts over). Run
+nothing else on the machine meanwhile.
+
+**How a run works.** Start all routers and wait until every table equals the
+Floyd-Warshall answer; count messages for 10 s of quiet; cut one link and wait
+for correct tables; restore it and wait again. Convergence time is the last table
+change on any router minus the moment of the command.
+
+**Choices that affect the numbers**
+
+- Generated networks are a ring plus random chords with 1.5 links per router, like
+  the lab. Runs 1 to 3 use three different networks, the same three for every mode.
+- The link that is cut is the one whose loss changes the most shortest paths.
+- After a restore, the wait for the next HELLO (0 to 1 s) is reported separately
+  from the time the algorithm needs.
+- Routers queue log lines and write them from the timer thread, so disk speed is
+  not counted as convergence time.
+- `netem` sits on both interfaces of the Linux router. The operator's own cut and
+  restore commands bypass it, so a lost command is not mistaken for slow routing.
+
+**Findings** (all numbers in `results/summary.md`)
+
+- **Link state recovers from a cut faster**, at 64 routers in 83 ms on average
+  against 237 ms for distance vector and 209 ms with poisoned reverse. An LSA is
+  flooded at once; a vector is only passed on after each router has recomputed.
+- **Link state costs more when nothing happens**: 1,879 messages per second
+  against 288 at 64 routers, because each of the n LSAs is refreshed over every
+  link. These rates depend on the refresh timers (LSA 5 s, vectors 2 s).
+- **A cut costs distance vector more**: 897 kB against 52 kB at 64 routers. Every
+  vector carries all prefixes, and tables pass through intermediate values.
+- **After a restore the two are similar** once the link is noticed.
+- **Loss hurts distance vector after a restore.** When its one update is lost, the
+  neighbour waits for the next periodic vector: 0.4 to 1.6 s in three of twelve
+  runs at 5 and 10% loss. None of the six link-state runs was delayed.
+
+- **Loss does not slow the packets that arrive.** Without added delay the median
+  round trip is 11.6 to 12.0 ms at 0, 5 and 10% loss, with a 95th percentile near
+  16.6 ms. Loss shows up as missing answers instead: 90% answered at 5% and 82% at
+  10%, close to the 0.95^2 = 90% and 0.90^2 = 81% expected, since the request and
+  its ACK each cross the lossy router once. This run uses no retransmission.
+- **Without added delay, processing dominates.** A ping between the hosts takes
+  about 0.1 ms, so nearly all of the 12 ms is the Python routers and endpoints.
+  Adding 20 ms each way raises the median to about 56 ms.
+
+The latency conditions are interleaved (every condition once, then again), so a
+slow spell of the machine cannot look like an effect of loss.
 
 ## 16. Status and roadmap
 
@@ -517,11 +578,11 @@ control overhead, and the sender's `SUMMARY` line for delivery ratio and RTT.
 | HMAC on every frame, input validation, fuzz tests | done |
 | Docker two-subnet lab, captures, Wireshark dissector | done |
 | VLSM plan; MGMT subnet added to the lab with the dashboard | planned |
-| `DEST_UNREACHABLE` message with error codes | planned |
+| `DEST_UNREACHABLE` message with error codes | done |
 | E1: live dashboard of topology and shortest-path trees, fed over TCP | planned |
 | E2: file transfer across the overlay, with traceroute on TTL expiry | traceroute done; file transfer planned |
-| E3: link state vs distance vector overhead and convergence as the network grows (8 to 64 routers) | counters done; runner and graphs planned |
-| Experiment runner: CSV output, 3 runs per condition, graphs | planned |
+| E3: link state vs distance vector overhead and convergence as the network grows (8 to 64 routers) | done |
+| Experiment runner: CSV output, 3 runs per condition, graphs | done |
 | Two-MacBook deployment with a Linux VM router | planned |
 | Per-neighbour rate limiting | planned |
 
@@ -550,8 +611,18 @@ config/topology.json         lab topology (Docker addresses)
 config/topology.local.json   same topology on 127.0.0.1
 common/protocol.py           wire format, checksum, HMAC, longest_prefix_match
 common/config.py             topology loader and validation
-router/node.py               router process: HELLO, LS, DV, forwarding, logging
+router/node.py               router process: socket, HELLO, link control, forwarding, errors
+router/linkstate.py          LSAs, flooding, LSDB, SPF
+router/distvector.py         vectors, Bellman-Ford updates, poisoned reverse
 router/algorithms.py         dijkstra and bellman_ford as pure functions
+router/tables.py             routes and the longest-prefix-match forwarding table
+router/timers.py             repeating timer on the monotonic clock
+router/events.py             machine-readable event record (JSON lines)
+experiments/topogen.py       topology generator and Floyd-Warshall reference
+experiments/lab.py           runs all routers locally or in Docker and follows them
+experiments/run.py           scaling, loss and latency experiments, results to CSV
+experiments/plot.py          graphs and summary table from the CSVs
+results/                     measured data (CSV), summary.md, figures/
 endpoints/sender.py          --send, --traceroute, --break-link, --restore-link, --send-tampered
 endpoints/receiver.py        prints payload, path, TTL and latency; sends ACKs
 docker/Dockerfile            python:3.12-alpine with iproute2, tcpdump, iputils, bash
@@ -565,8 +636,10 @@ scripts/install_wireshark_plugin.sh   installs the dissector permanently
 wireshark/p6net.lua          Wireshark dissector for P6NET
 tests/test_protocol.py       protocol, algorithm and config tests
 tests/test_robustness.py     fuzz tests against a live router object
+tests/test_routing.py        whole-network tests over an in-memory wire
 docs/proposal/               project proposal (PDF and DOCX) and its sources
 requirements.txt             standard library only
+requirements-plots.txt       matplotlib, for experiments/plot.py only
 ```
 
 ## 19. References
