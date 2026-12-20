@@ -1,0 +1,51 @@
+{
+  "name": "P6 Mini Internet (Docker lab)",
+  "security": {
+    "hmac_key": "csc332-p6-mini-internet-shared-key"
+  },
+  "timers": {
+    "hello_interval": 1.0,
+    "dead_interval": 3.0,
+    "lsa_refresh": 5.0,
+    "lsa_max_age": 20.0,
+    "dv_interval": 2.0,
+    "stats_interval": 10.0
+  },
+  "protocol": {
+    "default_ttl": 16,
+    "max_payload": 8192,
+    "dv_infinity": 16
+  },
+  "machines": {
+    "host-a": { "ip": "10.1.7.2",  "subnet": "10.1.7.0/26",  "gateway": "10.1.7.1"  },
+    "host-b": { "ip": "10.1.7.66", "subnet": "10.1.7.64/27", "gateway": "10.1.7.65" }
+  },
+  "routers": {
+    "R1": { "machine": "host-a", "port": 5001, "vip": "10.200.1.1", "prefix": "10.200.1.0/24" },
+    "R2": { "machine": "host-a", "port": 5002, "vip": "10.200.2.1", "prefix": "10.200.2.0/24" },
+    "R3": { "machine": "host-a", "port": 5003, "vip": "10.200.3.1", "prefix": "10.200.3.0/24" },
+    "R4": { "machine": "host-a", "port": 5004, "vip": "10.200.4.1", "prefix": "10.200.4.0/24" },
+    "R5": { "machine": "host-b", "port": 5005, "vip": "10.200.5.1", "prefix": "10.200.5.0/24" },
+    "R6": { "machine": "host-b", "port": 5006, "vip": "10.200.6.1", "prefix": "10.200.6.0/24" },
+    "R7": { "machine": "host-b", "port": 5007, "vip": "10.200.7.1", "prefix": "10.200.7.0/24" },
+    "R8": { "machine": "host-b", "port": 5008, "vip": "10.200.8.1", "prefix": "10.200.8.0/24" }
+  },
+  "links": [
+    { "a": "R1", "b": "R2", "cost": 1 },
+    { "a": "R1", "b": "R3", "cost": 2 },
+    { "a": "R1", "b": "R4", "cost": 3 },
+    { "a": "R2", "b": "R3", "cost": 3 },
+    { "a": "R2", "b": "R4", "cost": 4 },
+    { "a": "R3", "b": "R6", "cost": 2, "note": "cross-subnet primary" },
+    { "a": "R4", "b": "R7", "cost": 5, "note": "cross-subnet backup" },
+    { "a": "R5", "b": "R6", "cost": 1 },
+    { "a": "R5", "b": "R7", "cost": 4 },
+    { "a": "R5", "b": "R8", "cost": 3 },
+    { "a": "R6", "b": "R8", "cost": 2 },
+    { "a": "R7", "b": "R8", "cost": 1 }
+  ],
+  "endpoints": {
+    "sender":   { "machine": "host-a", "port": 6001, "vip": "10.200.1.10", "router": "R1" },
+    "receiver": { "machine": "host-b", "port": 6008, "vip": "10.200.8.10", "router": "R8" }
+  }
+}

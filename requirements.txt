@@ -1,0 +1,2 @@
+# The simulator uses only the Python 3.9+ standard library; there is nothing to pip install.
+# Runtime tools: Docker Desktop or OrbStack (lab), Wireshark (optional, for captures).
