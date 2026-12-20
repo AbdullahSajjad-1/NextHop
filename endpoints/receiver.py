@@ -67,9 +67,6 @@ def main(argv=None):
         latency_ms = (time.time() - float(sent_ts)) * 1000 if sent_ts else None
         lat = f"{latency_ms:.2f} ms" if latency_ms is not None else "n/a"
         kind = f"probe ttl={body['probe']}" if body.get("probe") is not None else "DATA"
-        log(args.name, f"RECV {kind} #{received} from {pkt.src_vip}: msg={body.get('msg')!r} "
-                       f"path={' -> '.join(trace) or '?'} ttl_remaining={pkt.ttl} latency={lat}")
-
         ack = {
             "ack_for": body.get("seq"), "probe": body.get("probe"), "msg": body.get("msg"),
             "fwd_path": trace, "rx_ttl": pkt.ttl, "one_way_ms": latency_ms,
@@ -77,6 +74,9 @@ def main(argv=None):
         }
         sock.sendto(pack_packet(MsgType.ACK, me.vip, pkt.src_vip, ack, key,
                                 ttl=topo.default_ttl, max_payload=topo.max_payload), gateway)
+        # Log after answering: writing the line must not count as network latency.
+        log(args.name, f"RECV {kind} #{received} from {pkt.src_vip}: msg={body.get('msg')!r} "
+                       f"path={' -> '.join(trace) or '?'} ttl_remaining={pkt.ttl} latency={lat}")
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ local p6 = Proto("p6net", "P6NET/1.0 Mini Internet")
 
 local msg_types = {
   [1] = "HELLO", [2] = "LSA", [3] = "DV", [4] = "DATA",
-  [5] = "ACK", [6] = "TRACE_TTL_EXCEEDED", [7] = "CTRL_LINK_STATE",
+  [5] = "ACK", [6] = "TRACE_TTL_EXCEEDED", [7] = "CTRL_LINK_STATE", [8] = "DEST_UNREACHABLE",
 }
 
 local f = p6.fields

@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""P6 overlay router: one UDP socket, HELLO keepalives, LS (Dijkstra) or DV (Bellman-Ford).
+"""P6 overlay router: one UDP socket, HELLO keepalives, routing and hop-by-hop forwarding.
 
     python3 router/node.py --node R1 --config config/topology.json --mode ls
     python3 router/node.py --node R1 --config config/topology.json --mode dv --poisoned-reverse
+
+This file is the router itself: socket, neighbors, forwarding. The two routing
+algorithms plug in through the same five calls (start, neighbor_up,
+neighbor_down, receive, tick): see linkstate.py and distvector.py.
 """
 from __future__ import annotations
 
 import argparse
-import ipaddress
 import os
 import signal
 import socket
 import sys
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -22,12 +24,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from common.config import Topology, load_topology  # noqa: E402
 from common.protocol import (  # noqa: E402
-    FLAG_POISONED_REVERSE, BadHMAC, MsgType, Packet, ProtocolError, describe,
-    longest_prefix_match, pack_packet, repack, unpack_packet,
+    BadHMAC, MsgType, Packet, ProtocolError, Unreachable, describe, pack_packet, repack,
+    unpack_packet,
 )
-from router.algorithms import LOCAL, bellman_ford, dijkstra  # noqa: E402
+from router.distvector import DistanceVector  # noqa: E402
+from router.events import EventLog, LineWriter  # noqa: E402
+from router.linkstate import LinkState  # noqa: E402
+from router.tables import HOST, LOCAL, ForwardingTable, Route  # noqa: E402
+from router.timers import Periodic  # noqa: E402
 
-HOST = "HOST"  # route kind: deliver to an attached endpoint
+TICK = 0.05  # seconds between passes of the timer thread
 
 
 def json_object(pkt: Packet) -> dict:
@@ -38,100 +44,101 @@ def json_object(pkt: Packet) -> dict:
     return body
 
 
-@dataclass(frozen=True)
-class Route:
-    next_hop: str  # neighbor router id, LOCAL or HOST
-    cost: int
-
-    def __str__(self):
-        return f"{self.next_hop:<5} cost {self.cost}"
-
-
-@dataclass
-class LsdbEntry:
-    lsa: dict
-    received: float
-
-
 class Router:
-    def __init__(self, topo: Topology, rid: str, mode: str, poisoned_reverse: bool,
-                 state_dir: Optional[Path] = None):
+    def __init__(self, topo: Topology, rid: str, mode: str, poisoned_reverse: bool = False,
+                 state_dir: Optional[Path] = None, sock=None):
         if rid not in topo.routers:
             raise SystemExit(f"unknown router {rid}; config has {', '.join(topo.routers)}")
         self.topo = topo
         self.id = rid
         self.cfg = topo.routers[rid]
         self.mode = mode
-        self.poisoned_reverse = poisoned_reverse
         self.state_dir = state_dir
         self.key = topo.hmac_key
         self.t = topo.timers
-        self.inf = topo.dv_infinity
 
         self.nbr_cost: Dict[str, int] = topo.neighbors(rid)
         self.nbr_addr = {n: topo.routers[n].addr for n in self.nbr_cost}
         self.addr_to_router = topo.router_by_addr()
         self.local_hosts = {vip: ep.addr for vip, ep in topo.endpoints_on(rid).items()}
 
-        self.lock = threading.RLock()
+        self.lock = threading.RLock()  # receive thread and timer thread share all state below
         self.running = True
-        self.last_hello: Dict[str, float] = {}
+        self.last_hello: Dict[str, float] = {}  # monotonic time of the last HELLO per neighbor
         self.up: set = set()
         self.admin_down: set = set()
+        self.pending_up: Dict[str, dict] = {}  # restore events waiting for the first HELLO
         self.routes: Dict[str, Route] = {}
-        self.trigger = {"id": f"{rid}-boot", "ts": time.time()}
+        self.fib = ForwardingTable({})
+        self.trigger = {"id": f"{rid}-boot", "ts": time.time()}  # event behind the current table
 
-        # link state
-        self.lsdb: Dict[str, LsdbEntry] = {}
-        self.my_seq = 0
-        # distance vector
-        self.dv_vectors: Dict[str, Dict[str, int]] = {}
+        # {type: [messages, bytes]}; "triggered" is the part of tx caused by a change,
+        # so tx minus triggered is the cost of keeping a quiet network alive.
+        self.stats = {"tx": {}, "rx": {}, "triggered": {}, "dropped": 0, "forwarded": 0}
+        self.snapshot_due = False
+        self.routes_unsaved = False
+        self.flush_lock = threading.Lock()
+        self.text_log = LineWriter(sys.stdout)
+        self.events = EventLog(rid, state_dir / f"{rid}.events.jsonl" if state_dir else None)
 
-        self.stats = {"tx": {}, "rx": {}, "dropped": 0, "forwarded": 0}
+        self.hello_timer = Periodic(self.t["hello_interval"])
+        self.stats_timer = Periodic(self.t["stats_interval"], first_in=self.t["stats_interval"])
+        self.routing = LinkState(self) if mode == "ls" else DistanceVector(self, poisoned_reverse)
 
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(self.cfg.addr)
-        self.sock.settimeout(0.5)
+        self.sock = sock or self.open_socket()
+
+    def open_socket(self) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(self.cfg.addr)
+        sock.settimeout(0.5)
+        return sock
 
     # ------------------------------------------------------------------ utils
     def log(self, msg: str):
+        """Stamp the line now; flush() writes it within one tick."""
         now = time.time()
         stamp = time.strftime("%H:%M:%S", time.localtime(now)) + f".{int(now * 1000) % 1000:03d}"
-        print(f"{stamp} [{self.id}] {msg}", flush=True)
+        self.text_log.add(f"{stamp} [{self.id}] {msg}")
 
-    def _count(self, direction: str, msg_type: int, nbytes: int):
-        name = MsgType(msg_type).name
-        c = self.stats[direction].setdefault(name, [0, 0])
+    def flush(self):
+        """Write queued output. Never called with the state lock held, so it cannot delay routing."""
+        with self.flush_lock:
+            self.text_log.flush()
+            self.events.flush()
+            if self.routes_unsaved:
+                self.routes_unsaved = False
+                self.write_routes()
+
+    def _count(self, counter: str, msg_type: int, nbytes: int):
+        c = self.stats[counter].setdefault(MsgType(msg_type).name, [0, 0])
         c[0] += 1
         c[1] += nbytes
 
-    def send_raw(self, frame: bytes, addr: Tuple[str, int], msg_type: int):
+    def send_raw(self, frame: bytes, addr: Tuple[str, int], msg_type: int, triggered: bool = False):
         try:
             self.sock.sendto(frame, addr)
-            self._count("tx", msg_type, len(frame))
         except OSError as e:
             self.log(f"WARN sendto {addr} failed: {e}")
+            return
+        self._count("tx", msg_type, len(frame))
+        if triggered:
+            self._count("triggered", msg_type, len(frame))
 
-    def send(self, msg_type: int, dst_vip: str, payload, addr, ttl: int = 1, flags: int = 0):
-        frame = pack_packet(msg_type, self.cfg.vip, dst_vip, payload, self.key, ttl=ttl,
-                            flags=flags, max_payload=self.topo.max_payload)
-        self.send_raw(frame, addr, msg_type)
-
-    def send_to_nbr(self, nbr: str, msg_type: int, payload, flags: int = 0):
-        self.send(msg_type, self.topo.routers[nbr].vip, payload, self.nbr_addr[nbr], flags=flags)
+    def send_to_nbr(self, nbr: str, msg_type: int, payload, flags: int = 0, triggered: bool = False):
+        """One control message over one link (TTL 1: control messages never travel further)."""
+        frame = pack_packet(msg_type, self.cfg.vip, self.topo.routers[nbr].vip, payload, self.key,
+                            ttl=1, flags=flags, max_payload=self.topo.max_payload)
+        self.send_raw(frame, self.nbr_addr[nbr], msg_type, triggered)
 
     # ------------------------------------------------------------- lifecycle
     def run(self):
         self.log(f"starting mode={self.mode}"
-                 f"{' poisoned-reverse' if self.poisoned_reverse else ''} "
+                 f"{' poisoned-reverse' if getattr(self.routing, 'poisoned_reverse', False) else ''} "
                  f"bind={self.cfg.ip}:{self.cfg.port} vip={self.cfg.vip} prefix={self.cfg.prefix} "
                  f"neighbors={','.join(f'{n}({c})' for n, c in sorted(self.nbr_cost.items()))}")
         with self.lock:
-            if self.mode == "ls":
-                self.originate_lsa("boot")
-            else:
-                self.dv_recompute("boot")
+            self.routing.start()
         threading.Thread(target=self.timer_loop, name="timers", daemon=True).start()
         while self.running:
             try:
@@ -154,52 +161,44 @@ class Router:
         self.running = False
         self.log_stats("final")
         self.log("stopped")
+        self.flush()
         try:
             self.sock.close()
         except OSError:
             pass
 
     def timer_loop(self):
-        now = time.monotonic()
-        next_hello = now
-        next_refresh = now + self.t["lsa_refresh"]
-        next_dv = now + self.t["dv_interval"]
-        next_stats = now + self.t["stats_interval"]
         while self.running:
             try:
-                next_hello, next_refresh, next_dv, next_stats = self.timer_tick(
-                    next_hello, next_refresh, next_dv, next_stats)
+                with self.lock:
+                    self.tick(time.monotonic())
+                self.flush()
             except Exception as e:  # never let the keepalive thread die
                 self.log(f"ERROR in timer thread: {type(e).__name__}: {e}")
-            time.sleep(0.05)
+            time.sleep(TICK)
 
-    def timer_tick(self, next_hello, next_refresh, next_dv, next_stats):
-        """One pass of the timer thread: HELLOs, dead-neighbor checks, LSA refresh/aging or DV updates."""
-        now = time.monotonic()
-        with self.lock:
-            if now >= next_hello:
-                next_hello += self.t["hello_interval"]
-                for nbr in sorted(self.nbr_cost):
-                    if nbr not in self.admin_down:
-                        self.send_to_nbr(nbr, MsgType.HELLO,
-                                         {"router": self.id, "heard": sorted(self.up)})
-            wall = time.time()
-            for nbr in sorted(self.up):
-                if wall - self.last_hello.get(nbr, 0) > self.t["dead_interval"]:
-                    self.neighbor_down(nbr, f"no HELLO for {self.t['dead_interval']:.1f}s",
-                                       {"id": f"{self.id}-timeout-{nbr}", "ts": wall})
-            if self.mode == "ls":
-                if now >= next_refresh:
-                    next_refresh += self.t["lsa_refresh"]
-                    self.originate_lsa("refresh", quiet=True)
-                self.age_lsdb()
-            elif now >= next_dv:
-                next_dv += self.t["dv_interval"]
-                self.dv_advertise()
-            if now >= next_stats:
-                next_stats += self.t["stats_interval"]
-                self.log_stats("periodic")
-        return next_hello, next_refresh, next_dv, next_stats
+    def tick(self, now: float):
+        """One pass of the timer thread: HELLOs, dead neighbors, routing timers, counters."""
+        if self.hello_timer.due(now):
+            self.send_hellos()
+        for nbr in sorted(self.up):
+            if now - self.last_hello[nbr] > self.t["dead_interval"]:
+                self.neighbor_down(nbr, f"no HELLO for {self.t['dead_interval']:.1f}s",
+                                   {"id": f"{self.id}-timeout-{nbr}", "ts": time.time()})
+        self.routing.tick(now)
+        if self.stats_timer.due(now):
+            self.log_stats("periodic")
+        if self.snapshot_due:
+            self.snapshot_due = False
+            self.events.emit("snapshot", cpu_s=time.process_time(), **self.stats)
+
+    def send_hellos(self):
+        for nbr in sorted(self.nbr_cost):
+            if nbr not in self.admin_down:
+                self.send_hello(nbr)
+
+    def send_hello(self, nbr: str):
+        self.send_to_nbr(nbr, MsgType.HELLO, {"router": self.id, "heard": sorted(self.up)})
 
     def log_stats(self, label: str):
         tx = " ".join(f"{k}={v[0]}/{v[1]}B" for k, v in sorted(self.stats["tx"].items()))
@@ -238,73 +237,45 @@ class Router:
         t = pkt.msg_type
         if t == MsgType.HELLO:
             self.on_hello(pkt, from_router, src)
-        elif t == MsgType.LSA:
-            if self.mode == "ls" and from_router in self.nbr_cost:
-                self.install_lsa(self.parse_lsa(json_object(pkt)), from_router)
-        elif t == MsgType.DV:
-            if self.mode == "dv" and from_router in self.nbr_cost:
-                self.on_dv(json_object(pkt), from_router)
+        elif t in (MsgType.LSA, MsgType.DV):
+            # Ignore the other algorithm's messages and anyone who is not a neighbor.
+            if t == self.routing.msg_type and from_router in self.nbr_cost:
+                self.routing.receive(json_object(pkt), from_router)
         elif t == MsgType.CTRL_LINK_STATE:
             self.on_ctrl(pkt, src)
-        elif t in (MsgType.DATA, MsgType.ACK, MsgType.TRACE_TTL_EXCEEDED):
+        else:  # DATA, ACK, TRACE_TTL_EXCEEDED, DEST_UNREACHABLE travel hop by hop
             self.on_routed(pkt, src, from_router)
 
-    def parse_lsa(self, lsa: dict) -> dict:
-        """Validate an LSA before it can reach the LSDB (and later Dijkstra)."""
-        origin, seq = lsa.get("origin"), lsa.get("seq")
-        links, prefixes = lsa.get("links"), lsa.get("prefixes")
-        if origin not in self.topo.routers:
-            raise ValueError(f"unknown origin {origin!r}")
-        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
-            raise ValueError("seq must be a non-negative integer")
-        if not isinstance(links, dict) or not all(
-                n in self.topo.routers and isinstance(c, int) and not isinstance(c, bool) and c > 0
-                for n, c in links.items()):
-            raise ValueError("links must map router ids to positive integer costs")
-        if not isinstance(prefixes, list) or not prefixes:
-            raise ValueError("prefixes must be a non-empty list")
-        for prefix in prefixes:
-            ipaddress.IPv4Network(prefix)  # raises ValueError if malformed
-        trigger = lsa.get("trigger")
-        if not (isinstance(trigger, dict) and isinstance(trigger.get("ts"), (int, float))):
-            lsa["trigger"] = {"id": f"{origin}-unknown", "ts": time.time()}
-        return lsa
-
+    # ------------------------------------------------------------ neighbors
     def on_hello(self, pkt: Packet, from_router: Optional[str], src):
-        body = json_object(pkt)
-        claimed = body.get("router")
+        claimed = json_object(pkt).get("router")
         if claimed != from_router or claimed not in self.nbr_cost:
             self.log(f"WARN ignoring HELLO claiming {claimed!r} from {src[0]}:{src[1]}")
             return
-        self.last_hello[claimed] = time.time()
+        self.last_hello[claimed] = time.monotonic()
         if claimed not in self.up:
             self.neighbor_up(claimed)
 
-    # ----------------------------------------------------- neighbor changes
     def neighbor_up(self, nbr: str):
+        # After a restore command the event is that command, not this HELLO, so the
+        # measured recovery time includes the wait for the neighbor to be heard.
+        trigger = self.pending_up.pop(nbr, None) or {"id": f"{self.id}-up-{nbr}", "ts": time.time()}
         self.up.add(nbr)
-        self.log(f"NEIGHBOR {nbr} UP (cost {self.nbr_cost[nbr]})")
-        self.send_to_nbr(nbr, MsgType.HELLO, {"router": self.id, "heard": sorted(self.up)})
-        trigger = {"id": f"{self.id}-up-{nbr}", "ts": time.time()}
-        if self.mode == "ls":
-            for entry in list(self.lsdb.values()):  # database sync for the new adjacency
-                self.send_to_nbr(nbr, MsgType.LSA, entry.lsa)
-            self.originate_lsa(f"neighbor {nbr} up", trigger=trigger)
-        else:
-            self.dv_recompute(f"neighbor {nbr} up", trigger=trigger, force_advertise=True)
+        self.log(f"NEIGHBOR {nbr} UP (cost {self.nbr_cost[nbr]}) event={trigger['id']}")
+        self.events.emit("neighbor", nbr=nbr, state="up", reason="hello", event=trigger["id"])
+        self.send_hello(nbr)
+        self.routing.neighbor_up(nbr, trigger)
 
     def neighbor_down(self, nbr: str, reason: str, trigger: dict):
         if nbr not in self.up:
             return
         self.up.discard(nbr)
         self.log(f"NEIGHBOR {nbr} DOWN ({reason}) event={trigger['id']}")
-        if self.mode == "ls":
-            self.originate_lsa(f"neighbor {nbr} down", trigger=trigger)
-        else:
-            self.dv_vectors.pop(nbr, None)
-            self.dv_recompute(f"neighbor {nbr} down", trigger=trigger)
+        self.events.emit("neighbor", nbr=nbr, state="down", reason=reason, event=trigger["id"])
+        self.routing.neighbor_down(nbr, trigger)
 
     def on_ctrl(self, pkt: Packet, src):
+        """Cut or restore one of my links on command, then confirm to the controller."""
         body = json_object(pkt)
         a, b, state = body.get("a"), body.get("b"), body.get("state")
         event = {"id": body.get("event_id", "ctrl"), "ts": float(body.get("t0", time.time()))}
@@ -316,146 +287,52 @@ class Router:
             elif state == "down":
                 self.log(f"CTRL link {a}<->{b} set DOWN by {pkt.src_vip} event={event['id']}")
                 self.admin_down.add(other)
+                self.pending_up.pop(other, None)
                 self.neighbor_down(other, "CTRL_LINK_STATE down", event)
                 applied = True
             else:
                 self.log(f"CTRL link {a}<->{b} set UP by {pkt.src_vip} event={event['id']}")
                 self.admin_down.discard(other)
-                self.last_hello.pop(other, None)
+                if other not in self.up:
+                    self.pending_up[other] = event
                 applied = True
         reply = {"ctrl_ack": body.get("event_id"), "router": self.id, "applied": applied}
-        self.send(MsgType.ACK, pkt.src_vip, reply, src)
-
-    # ------------------------------------------------------------ link state
-    def originate_lsa(self, reason: str, trigger: Optional[dict] = None, quiet: bool = False):
-        self.my_seq = max(self.my_seq + 1, int(time.time() * 1000))
-        lsa = {
-            "origin": self.id, "seq": self.my_seq,
-            "links": {n: self.nbr_cost[n] for n in sorted(self.up)},
-            "prefixes": [self.cfg.prefix],
-            "trigger": trigger or self.trigger,
-        }
-        if not quiet:
-            self.log(f"LSA originate seq={self.my_seq} ({reason}) links={lsa['links']}")
-        self.install_lsa(lsa, None)
-
-    def install_lsa(self, lsa: dict, from_nbr: Optional[str]):
-        origin, seq = lsa["origin"], int(lsa["seq"])
-        cur = self.lsdb.get(origin)
-        if cur is not None and seq <= int(cur.lsa["seq"]):
-            if seq < int(cur.lsa["seq"]) and from_nbr:
-                self.send_to_nbr(from_nbr, MsgType.LSA, cur.lsa)  # neighbor is behind
-            return
-        changed = (cur is None or cur.lsa["links"] != lsa["links"]
-                   or cur.lsa["prefixes"] != lsa["prefixes"])
-        self.lsdb[origin] = LsdbEntry(lsa, time.time())
-        for nbr in sorted(self.up):
-            if nbr != from_nbr:
-                self.send_to_nbr(nbr, MsgType.LSA, lsa)
-        if changed:
-            self.run_spf(lsa.get("trigger") or self.trigger, f"LSA {origin} seq={seq}")
-
-    def age_lsdb(self):
-        now = time.time()
-        stale = [o for o, e in self.lsdb.items()
-                 if o != self.id and now - e.received > self.t["lsa_max_age"]]
-        for origin in stale:
-            del self.lsdb[origin]
-            self.log(f"LSA {origin} aged out")
-        if stale:
-            self.run_spf({"id": f"{self.id}-age", "ts": now}, "LSA aged out")
-
-    def run_spf(self, trigger: dict, cause: str):
-        t0 = time.perf_counter()
-        links = {o: e.lsa["links"] for o, e in self.lsdb.items()}
-        # two-way check: use u->v only if v also reports v->u
-        graph = {u: {v: int(c) for v, c in nbrs.items() if u in links.get(v, {})}
-                 for u, nbrs in links.items()}
-        dist, first_hop = dijkstra(graph, self.id)
-        routes: Dict[str, Route] = {}
-        for origin, entry in self.lsdb.items():
-            if origin != self.id and origin in dist:
-                for prefix in entry.lsa["prefixes"]:
-                    routes[prefix] = Route(first_hop[origin], dist[origin])
-        spf_ms = (time.perf_counter() - t0) * 1000
-        self.install_routes(routes, trigger, f"{cause}; dijkstra {spf_ms:.3f} ms")
-
-    # ------------------------------------------------------- distance vector
-    def on_dv(self, body: dict, nbr: str):
-        raw = body.get("vector")
-        if not isinstance(raw, dict):
-            raise ValueError("vector must be an object")
-        vector = {}
-        for prefix, cost in raw.items():
-            ipaddress.IPv4Network(prefix)
-            if not isinstance(cost, int) or isinstance(cost, bool) or cost < 0:
-                raise ValueError(f"bad cost {cost!r} for {prefix}")
-            vector[prefix] = min(cost, self.inf)
-        trigger = body.get("trigger")
-        if not (isinstance(trigger, dict) and isinstance(trigger.get("ts"), (int, float))):
-            body["trigger"] = None
-        if self.dv_vectors.get(nbr) == vector:
-            return
-        self.dv_vectors[nbr] = vector
-        if nbr in self.up:
-            self.dv_recompute(f"DV from {nbr}", trigger=body.get("trigger"))
-
-    def dv_recompute(self, cause: str, trigger: Optional[dict] = None,
-                     force_advertise: bool = False):
-        t0 = time.perf_counter()
-        costs = {n: self.nbr_cost[n] for n in self.up}
-        vectors = {n: v for n, v in self.dv_vectors.items() if n in self.up}
-        table = bellman_ford([self.cfg.prefix], costs, vectors, self.inf)
-        routes = {p: Route(nh, c) for p, (c, nh) in table.items() if nh != LOCAL}
-        bf_ms = (time.perf_counter() - t0) * 1000
-        changed = self.install_routes(routes, trigger or self.trigger,
-                                      f"{cause}; bellman-ford {bf_ms:.3f} ms")
-        if changed or force_advertise:
-            self.dv_advertise()
-
-    def dv_advertise(self):
-        for nbr in sorted(self.up):
-            vector = {self.cfg.prefix: 0}
-            for prefix, route in self.routes.items():
-                if route.next_hop in (LOCAL, HOST):
-                    continue
-                poisoned = self.poisoned_reverse and route.next_hop == nbr
-                vector[prefix] = self.inf if poisoned else route.cost
-            flags = FLAG_POISONED_REVERSE if self.poisoned_reverse else 0
-            self.send_to_nbr(nbr, MsgType.DV,
-                             {"origin": self.id, "vector": vector, "trigger": self.trigger},
-                             flags=flags)
+        frame = pack_packet(MsgType.ACK, self.cfg.vip, pkt.src_vip, reply, self.key, ttl=1,
+                            max_payload=self.topo.max_payload)
+        self.send_raw(frame, src, MsgType.ACK)
 
     # --------------------------------------------------------- route table
     def install_routes(self, routes: Dict[str, Route], trigger: dict, cause: str) -> bool:
+        """Replace the routing table; log, time and record the change. False if nothing changed."""
         routes = dict(routes)
         routes[self.cfg.prefix] = Route(LOCAL, 0)
         for vip in self.local_hosts:
             routes[f"{vip}/32"] = Route(HOST, 0)
         if routes == self.routes:
             return False
-        old = self.routes
-        self.routes = routes
+        old, self.routes = self.routes, routes
+        self.fib = ForwardingTable(routes)
         self.trigger = trigger
         conv_ms = (time.time() - float(trigger["ts"])) * 1000
-        changes = []
-        for prefix in sorted(set(old) | set(routes)):
-            a, b = old.get(prefix), routes.get(prefix)
-            if a != b:
-                fmt = lambda r: "-" if r is None else f"{r.next_hop}/{r.cost}"
-                changes.append(f"{prefix}:{fmt(a)}->{fmt(b)}")
+        changed = [p for p in sorted(set(old) | set(routes)) if old.get(p) != routes.get(p)]
         self.log(f"ROUTE_UPDATE event={trigger['id']} convergence_ms={conv_ms:.1f} "
-                 f"cause=[{cause}] changes={len(changes)}")
-        for c in changes:
-            self.log(f"    {c}")
-        self.write_routes()
+                 f"cause=[{cause}] changes={len(changed)}")
+        for p in changed:
+            before, after = ("-" if r is None else f"{r.next_hop}/{r.cost}"
+                             for r in (old.get(p), routes.get(p)))
+            self.log(f"    {p}:{before}->{after}")
+        self.events.emit("route_update", event=trigger["id"], convergence_ms=round(conv_ms, 3),
+                         changes={p: [routes[p].next_hop, routes[p].cost] if p in routes else None
+                                  for p in changed})
+        self.routes_unsaved = True
         return True
 
     def write_routes(self):
         if not self.state_dir:
             return
+        routes = self.routes  # replaced as a whole on every change, never edited in place
         lines = [f"# {self.id} ({self.mode}) routing table @ {time.strftime('%H:%M:%S')}"]
-        lines += [f"{p:<18} via {r}" for p, r in sorted(self.routes.items())]
+        lines += [f"{p:<18} via {r}" for p, r in sorted(routes.items())]
         path = self.state_dir / f"{self.id}.routes.txt"
         tmp = path.with_suffix(".tmp")
         try:
@@ -475,40 +352,47 @@ class Router:
         if ttl <= 0:
             self.stats["dropped"] += 1
             self.log(f"TTL expired: {describe(pkt)} from {from_router or src}")
-            if pkt.msg_type == MsgType.DATA:  # never answer an ACK/TRACE with a TRACE
-                reply = {"router": self.id, "router_vip": self.cfg.vip,
-                         "probe": (body or {}).get("probe") if isinstance(body, dict) else None,
-                         "trace": [self.id]}
-                self.originate(MsgType.TRACE_TTL_EXCEEDED, pkt.src_vip, reply)
+            self.reply_error(pkt, MsgType.TRACE_TTL_EXCEEDED)
             return
-        frame = repack(pkt, self.key, ttl=ttl, payload=body if traced else None)
-        self.forward(pkt, frame, ttl)
-
-    def originate(self, msg_type: int, dst_vip: str, payload):
-        frame = pack_packet(msg_type, self.cfg.vip, dst_vip, payload, self.key,
-                            ttl=self.topo.default_ttl, max_payload=self.topo.max_payload)
-        self.forward(unpack_packet(frame, self.key), frame, self.topo.default_ttl)
+        self.forward(pkt, repack(pkt, self.key, ttl=ttl, payload=body if traced else None), ttl)
 
     def forward(self, pkt: Packet, frame: bytes, out_ttl: int):
-        match = longest_prefix_match(pkt.dst_vip, self.routes)
+        match = self.fib.lookup(pkt.dst_vip)
         if match is None:
             self.stats["dropped"] += 1
             self.log(f"NO ROUTE to {pkt.dst_vip}: dropped {describe(pkt)}")
+            self.reply_error(pkt, MsgType.DEST_UNREACHABLE, Unreachable.NO_ROUTE)
             return
         net, route = match
-        if route.next_hop == HOST:
-            addr, where = self.local_hosts[pkt.dst_vip], f"host {pkt.dst_vip}"
-        elif route.next_hop == LOCAL:
+        if route.next_hop == LOCAL:
             self.stats["dropped"] += 1
             if pkt.dst_vip != self.cfg.vip:
                 self.log(f"HOST UNREACHABLE {pkt.dst_vip} in {net}: dropped {describe(pkt)}")
+                self.reply_error(pkt, MsgType.DEST_UNREACHABLE, Unreachable.NO_SUCH_HOST)
             return
+        if route.next_hop == HOST:
+            addr, where = self.local_hosts[pkt.dst_vip], f"host {pkt.dst_vip}"
         else:
             addr, where = self.nbr_addr[route.next_hop], route.next_hop
         self.stats["forwarded"] += 1
         self.log(f"FWD {pkt.type_name} {pkt.src_vip}->{pkt.dst_vip} ttl={out_ttl} "
                  f"match {net} -> {where}")
         self.send_raw(frame, addr, pkt.msg_type)
+
+    def reply_error(self, pkt: Packet, msg_type: int, code: Optional[Unreachable] = None):
+        """Tell the source why its packet died. Only DATA earns an error, so errors cannot
+        cause more errors (the same rule ICMP has)."""
+        if pkt.msg_type != MsgType.DATA:
+            return
+        body = pkt.try_json()
+        body = body if isinstance(body, dict) else {}
+        reply = {"router": self.id, "router_vip": self.cfg.vip, "dst": pkt.dst_vip,
+                 "ack_for": body.get("seq"), "probe": body.get("probe"), "trace": [self.id]}
+        if code is not None:
+            reply.update(code=int(code), reason=code.text)
+        frame = pack_packet(msg_type, self.cfg.vip, pkt.src_vip, reply, self.key,
+                            ttl=self.topo.default_ttl, max_payload=self.topo.max_payload)
+        self.forward(unpack_packet(frame, self.key), frame, self.topo.default_ttl)
 
 
 def main(argv=None):
@@ -517,7 +401,8 @@ def main(argv=None):
     ap.add_argument("--config", default=None, help="path to topology.json")
     ap.add_argument("--mode", choices=["ls", "dv"], default="ls")
     ap.add_argument("--poisoned-reverse", action="store_true", help="DV: advertise infinity back to the next hop")
-    ap.add_argument("--state-dir", default=None, help="write <node>.routes.txt here on every change")
+    ap.add_argument("--state-dir", default=None,
+                    help="write <node>.routes.txt and <node>.events.jsonl here")
     args = ap.parse_args(argv)
 
     topo = load_topology(args.config)
@@ -530,8 +415,13 @@ def main(argv=None):
         router.stop()
         sys.exit(0)
 
+    def _snapshot(*_):  # only set a flag here; the timer thread does the work under the lock
+        router.snapshot_due = True
+
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)
+    if hasattr(signal, "SIGUSR1"):  # not on Windows
+        signal.signal(signal.SIGUSR1, _snapshot)
     router.run()
 
 

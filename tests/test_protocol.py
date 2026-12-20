@@ -53,7 +53,7 @@ class TestHeader(unittest.TestCase):
         self.assertEqual(frame[34:], b"hi")
 
     def test_message_type_values(self):
-        self.assertEqual([t.value for t in p.MsgType], [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual([t.value for t in p.MsgType], [1, 2, 3, 4, 5, 6, 7, 8])
 
 
 class TestRoundTrip(unittest.TestCase):

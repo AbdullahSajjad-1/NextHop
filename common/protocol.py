@@ -53,6 +53,17 @@ class MsgType(enum.IntEnum):
     ACK = 0x05
     TRACE_TTL_EXCEEDED = 0x06
     CTRL_LINK_STATE = 0x07
+    DEST_UNREACHABLE = 0x08
+
+
+class Unreachable(enum.IntEnum):
+    """Error codes carried in a DEST_UNREACHABLE payload."""
+    NO_ROUTE = 0      # no prefix in the routing table covers the destination
+    NO_SUCH_HOST = 1  # the prefix is local, but no endpoint has that address
+
+    @property
+    def text(self) -> str:
+        return self.name.lower().replace("_", " ")
 
 
 FLAG_REQUIRES_ACK = 0x01

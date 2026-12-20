@@ -49,7 +49,8 @@ class TestRouterNeverCrashes(unittest.TestCase):
                     {"origin": "R2", "seq": 2, "links": ["R1"], "prefixes": ["10.200.2.0/24"]},
                     {"origin": "R2", "seq": 3, "links": {"R1": -4}, "prefixes": ["10.200.2.0/24"]},
                     {"origin": "R2", "seq": 4, "links": {"R1": 1}, "prefixes": ["300.1.1.0/24"]},
-                    {"origin": "R2", "seq": 5, "links": {"R1": 1}, "prefixes": "10.200.2.0/24"}],
+                    {"origin": "R2", "seq": 5, "links": {"R1": 1}, "prefixes": "10.200.2.0/24"},
+                    {"origin": "R2", "seq": 6, "links": {"R1": 1}, "prefixes": [5]}],
             T.DV: [b"\xff\xfe", {"vector": []}, {"vector": {"10.200.2.0/24": "zero"}},
                    {"vector": {"bogus": 1}}, {"vector": {"10.200.2.0/24": -1}}, {"vector": {"10.200.2.0/24": True}}],
             T.CTRL_LINK_STATE: [b"[]", {"a": "R1", "b": "R2", "state": "down", "t0": "yesterday"},
@@ -57,6 +58,7 @@ class TestRouterNeverCrashes(unittest.TestCase):
             T.DATA: [b"", b"raw bytes", {"trace": "R1"}, {"trace": [], "probe": {"x": 1}}],
             T.ACK: [b"\x00" * 50, {"trace": None}],
             T.TRACE_TTL_EXCEEDED: [b"?", {"router": None}],
+            T.DEST_UNREACHABLE: [b"", {"code": "zero"}, {"code": None, "trace": 3}],
         }
         for msg_type, payloads in bad_payloads.items():
             for payload in payloads:
@@ -71,8 +73,8 @@ class TestRouterNeverCrashes(unittest.TestCase):
                 for src in (neighbor, stranger):
                     r.handle_frame(frame, src)  # must not raise
             # nothing malformed reached the routing state
-            self.assertNotIn("R2", r.lsdb)
-            self.assertEqual(r.dv_vectors, {})
+            learned = r.routing.lsdb if r.mode == "ls" else r.routing.vectors
+            self.assertNotIn("R2", learned)
             self.assertGreater(r.stats["dropped"], 0)
 
     def test_random_garbage_and_mutations(self):
@@ -99,7 +101,7 @@ class TestRouterNeverCrashes(unittest.TestCase):
         lsa = {"origin": "R2", "seq": 10, "links": {"R1": 1}, "prefixes": ["10.200.2.0/24"],
                "trigger": {"id": "t", "ts": 0.0}}
         r.handle_frame(p.pack_packet(T.LSA, "10.200.2.1", r.cfg.vip, lsa, r.key), r.topo.routers["R2"].addr)
-        self.assertIn("R2", r.lsdb)
+        self.assertIn("R2", r.routing.lsdb)
 
 
 if __name__ == "__main__":

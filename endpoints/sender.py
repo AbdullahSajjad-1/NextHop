@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import socket
 import statistics
 import sys
@@ -65,9 +66,10 @@ class Sender:
                 return pkt, body
 
     # ------------------------------------------------------------------ send
-    def send(self, text: str, count: int, interval: float, timeout: float, retries: int) -> int:
+    def send(self, text: str, count: int, interval: float, timeout: float, retries: int,
+             csv_path=None) -> int:
         run = uuid.uuid4().hex[:6]
-        rtts, acked = [], 0
+        rtts, acked, rows = [], 0, []
         for i in range(1, count + 1):
             seq = f"{run}-{i}"
             got = None
@@ -76,14 +78,22 @@ class Sender:
                 t0 = time.perf_counter()
                 self.sock.sendto(self.frame(MsgType.DATA, payload, flags=FLAG_REQUIRES_ACK),
                                  self.gateway)
-                got = self.recv(timeout, lambda p, b: p.msg_type == MsgType.ACK
+                got = self.recv(timeout, lambda p, b: p.msg_type in
+                                (MsgType.ACK, MsgType.DEST_UNREACHABLE, MsgType.TRACE_TTL_EXCEEDED)
                                 and b.get("ack_for") == seq)
+                rtt = (time.perf_counter() - t0) * 1000
                 if got:
                     break
                 print(f"  seq {seq}: no ACK within {timeout}s (attempt {attempt + 1})")
-            if got:
+            status = got[0].type_name if got else "TIMEOUT"
+            path = got[1].get("fwd_path", []) if got else []
+            rows.append([i, status, attempt + 1, f"{rtt:.3f}" if got else "", "-".join(path)])
+            if got and got[0].msg_type != MsgType.ACK:  # a router reported an error
+                body = got[1]
+                print(f"{status} for {seq} from {body.get('router')} ({got[0].src_vip})"
+                      + (f": code {body['code']} ({body.get('reason')})" if "code" in body else ""))
+            elif got:
                 pkt, body = got
-                rtt = (time.perf_counter() - t0) * 1000
                 rtts.append(rtt)
                 acked += 1
                 if count == 1 or i <= 3:
@@ -93,6 +103,11 @@ class Sender:
                     print(f"ACK_PATH: {' -> '.join(body.get('trace', []))}")
             if i < count:
                 time.sleep(interval)
+        if csv_path:
+            with open(csv_path, "w", newline="") as f:
+                w = csv.writer(f)
+                w.writerow(["seq", "status", "attempts", "rtt_ms", "path"])
+                w.writerows(rows)
         if count > 1:
             loss = 100.0 * (count - acked) / count
             avg = statistics.mean(rtts) if rtts else float("nan")
@@ -109,7 +124,7 @@ class Sender:
             t0 = time.perf_counter()
             self.sock.sendto(self.frame(MsgType.DATA, payload, ttl=ttl), self.gateway)
             got = self.recv(timeout, lambda p, b: b.get("probe") == ttl and p.msg_type in
-                            (MsgType.TRACE_TTL_EXCEEDED, MsgType.ACK))
+                            (MsgType.TRACE_TTL_EXCEEDED, MsgType.DEST_UNREACHABLE, MsgType.ACK))
             rtt = (time.perf_counter() - t0) * 1000
             if not got:
                 print(f"HOP {ttl:2d}  *")
@@ -117,6 +132,10 @@ class Sender:
             pkt, body = got
             if pkt.msg_type == MsgType.TRACE_TTL_EXCEEDED:
                 print(f"HOP {ttl:2d}  {body.get('router')} ({pkt.src_vip})  {rtt:.2f} ms")
+            elif pkt.msg_type == MsgType.DEST_UNREACHABLE:
+                print(f"HOP {ttl:2d}  {body.get('router')} ({pkt.src_vip})  {rtt:.2f} ms  "
+                      f"!{body.get('reason')}")
+                return 1
             else:
                 print(f"HOP {ttl:2d}  {pkt.src_vip} (destination)  {rtt:.2f} ms")
                 return 0
@@ -181,6 +200,7 @@ def main(argv=None):
     ap.add_argument("--interval", type=float, default=0.2)
     ap.add_argument("--timeout", type=float, default=2.0)
     ap.add_argument("--retries", type=int, default=2)
+    ap.add_argument("--csv", default=None, help="--send: write one row per packet to this file")
     ap.add_argument("--max-hops", type=int, default=None)
     args = ap.parse_args(argv)
 
@@ -188,7 +208,8 @@ def main(argv=None):
     dst = args.dst or topo.endpoints["receiver"].vip
     s = Sender(topo, args.name, dst)
     if args.send is not None:
-        return s.send(args.send, args.count, args.interval, args.timeout, args.retries)
+        return s.send(args.send, args.count, args.interval, args.timeout, args.retries,
+                      args.csv)
     if args.traceroute:
         return s.traceroute(args.max_hops or topo.default_ttl, min(args.timeout, 1.0))
     if args.break_link:
