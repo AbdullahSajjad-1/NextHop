@@ -1,0 +1,2 @@
+# Only for experiments/plot.py. Routers, endpoints, tests and experiments need no packages.
+matplotlib==3.9.4
