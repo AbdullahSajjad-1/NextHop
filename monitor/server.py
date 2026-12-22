@@ -78,7 +78,8 @@ class Monitor:
             self.version += 1
             self.changed.notify_all()
         detail = {k: v for k, v in m.items() if k not in ("router", "kind", "t", "routes", "changes")}
-        self.log(f"{rid} {kind} {detail}")
+        if kind != "forward":
+            self.log(f"{rid} {kind} {detail}")
         return rid
 
     def view(self, since):

@@ -394,7 +394,7 @@ class Router:
         self.log(f"FWD {pkt.type_name} {pkt.src_vip}->{pkt.dst_vip} ttl={out_ttl} "
                  f"match {net} -> {where}")
         self.send_raw(frame, addr, pkt.msg_type)
-        if self.telemetry:  # not written to the event file, so experiments are unaffected
+        if self.telemetry and len(self.telemetry.queue) < 500:  # not written to the event file, so experiments are unaffected
             self.telemetry.send({"t": time.time(), "router": self.id, "kind": "forward",
                                  "type": pkt.type_name, "src": pkt.src_vip, "dst": pkt.dst_vip,
                                  "to": route.next_hop if route.next_hop != HOST else pkt.dst_vip})

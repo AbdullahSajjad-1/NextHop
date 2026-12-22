@@ -18,6 +18,7 @@ from common.config import load_topology  # noqa: E402
 from common.protocol import (  # noqa: E402
     BadHMAC, MsgType, ProtocolError, pack_packet, unpack_packet,
 )
+from endpoints.filetransfer import FileReceiver  # noqa: E402
 
 
 def log(name: str, msg: str):
@@ -30,7 +31,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="P6 Mini Internet receiver")
     ap.add_argument("--config", default=None)
     ap.add_argument("--name", default="receiver", help="endpoint name in topology.json")
+    ap.add_argument("--out", default="received", help="folder for received files")
     args = ap.parse_args(argv)
+    files = FileReceiver(args.out)
 
     topo = load_topology(args.config)
     me = topo.endpoints[args.name]
@@ -61,6 +64,16 @@ def main(argv=None):
         body = pkt.try_json()
         if not isinstance(body, dict):
             body = {"msg": pkt.payload.decode("utf-8", "replace"), "trace": []}
+        if "file" in body:
+            try:
+                extra = files.handle(pkt.src_vip, body["file"])
+            except (ValueError, KeyError, TypeError, OSError) as e:
+                log(args.name, f"DROP bad file message from {pkt.src_vip}: {type(e).__name__}: {e}")
+                continue
+            ack = {"ack_for": body.get("seq"), "trace": [], **extra}
+            sock.sendto(pack_packet(MsgType.ACK, me.vip, pkt.src_vip, ack, key,
+                                    ttl=topo.default_ttl, max_payload=topo.max_payload), gateway)
+            continue
         received += 1
         trace = body.get("trace", [])
         sent_ts = body.get("sent_ts")

@@ -22,6 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from common.config import load_topology  # noqa: E402
+from endpoints.filetransfer import send_file  # noqa: E402
 from common.protocol import (  # noqa: E402
     FLAG_REQUIRES_ACK, MsgType, ProtocolError, pack_packet, unpack_packet,
 )
@@ -193,9 +194,11 @@ def main(argv=None):
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--send", metavar="TEXT")
     g.add_argument("--traceroute", action="store_true")
+    g.add_argument("--send-file", metavar="PATH")
     g.add_argument("--break-link", nargs=2, metavar=("A", "B"))
     g.add_argument("--restore-link", nargs=2, metavar=("A", "B"))
     g.add_argument("--send-tampered", metavar="TEXT")
+    ap.add_argument("--window", type=int, default=8, help="--send-file: chunks in flight")
     ap.add_argument("--count", type=int, default=1)
     ap.add_argument("--interval", type=float, default=0.2)
     ap.add_argument("--timeout", type=float, default=2.0)
@@ -210,6 +213,10 @@ def main(argv=None):
     if args.send is not None:
         return s.send(args.send, args.count, args.interval, args.timeout, args.retries,
                       args.csv)
+    if args.send_file:
+        stats = send_file(s, args.send_file, window=max(1, args.window),
+                          interval=args.interval if "--interval" in (argv or sys.argv) else 0.0)
+        return 0 if stats["sha_ok"] else 1
     if args.traceroute:
         return s.traceroute(args.max_hops or topo.default_ttl, min(args.timeout, 1.0))
     if args.break_link:

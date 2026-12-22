@@ -1,5 +1,6 @@
 """Serves the dashboard and streams changes to the browser (Server-Sent Events)."""
 import json
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -41,6 +42,7 @@ def web_server(monitor, addr):
                     first = False
                 self.wfile.write(f"data: {json.dumps(message)}\n\n".encode())
                 self.wfile.flush()
+                time.sleep(0.03)  # batch bursts
 
         def log_message(self, *args):
             pass
