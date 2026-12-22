@@ -96,6 +96,7 @@ def send_file(sender, path, window=8, timeout=1.0, retries=30, interval=0.0):
                 if time.time() >= f[1]:
                     if f[2] > retries:
                         raise SystemExit(f"FILE failed: no ACK for {seq}")
+                    print(f"resend {seq}")
                     transmit(seq, f[0])
                     f[1], f[2] = time.time() + timeout, f[2] + 1
 
