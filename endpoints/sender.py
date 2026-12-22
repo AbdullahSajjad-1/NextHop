@@ -214,8 +214,13 @@ def main(argv=None):
         return s.send(args.send, args.count, args.interval, args.timeout, args.retries,
                       args.csv)
     if args.send_file:
-        stats = send_file(s, args.send_file, window=max(1, args.window),
+        stats = send_file(s, args.send_file, window=max(1, args.window), timeout=args.timeout,
                           interval=args.interval if "--interval" in (argv or sys.argv) else 0.0)
+        if args.csv:
+            with open(args.csv, "w", newline="") as f:
+                w = csv.DictWriter(f, list(stats))
+                w.writeheader()
+                w.writerow(stats)
         return 0 if stats["sha_ok"] else 1
     if args.traceroute:
         return s.traceroute(args.max_hops or topo.default_ttl, min(args.timeout, 1.0))

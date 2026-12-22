@@ -5,6 +5,7 @@ so an interrupted experiment continues where it stopped.
     python3 experiments/run.py scaling    # M1, M2, E3: 8 to 64 routers on this machine
     python3 experiments/run.py loss       # M1 with 0, 5, 10% loss between the subnets (Docker)
     python3 experiments/run.py latency    # M3 with loss and delay between the subnets (Docker)
+    python3 experiments/run.py goodput    # M4: file transfer under loss (Docker)
     python3 experiments/plot.py           # graphs from the CSVs (needs matplotlib)
 
 One measurement of convergence and overhead:
@@ -22,6 +23,7 @@ import argparse
 import csv
 import itertools
 import json
+import random
 import statistics
 import sys
 import time
@@ -45,6 +47,8 @@ ROUTING_FIELDS = [
     "msgs", "bytes", "triggered_msgs", "triggered_bytes", "cpu_pct", "neighbor_timeouts",
 ]
 LATENCY_FIELDS = ["loss_pct", "delay_ms", "run", "seq", "status", "rtt_ms", "path"]
+GOODPUT_FIELDS = ["loss_pct", "run", "bytes", "seconds", "goodput_kBps", "sent", "resent",
+                  "delivery_ratio", "sha_ok"]
 
 
 class Table:
@@ -209,6 +213,39 @@ def latency(args):
         docker_down(args)
 
 
+def goodput(args):
+    """M4: one file from host-a to host-b under loss."""
+    table = Table(RESULTS / "transfer.csv", GOODPUT_FIELDS, ["loss_pct", "run"], args.fresh)
+    docker_up()
+    out = f"{WORK}/goodput"
+    try:
+        with DockerLab("config/topology.json", "ls", out) as lab:
+            lab.spawn("host-b", ["endpoints/receiver.py", "--config", lab.config,
+                                 "--out", f"{out}/received"], f"{out}/receiver.log")
+            data = f"{out}/test.bin"
+            (ROOT / data).write_bytes(random.Random(1).randbytes(args.size))
+            netem(0, 0, CONTROL_PORT)
+            if not lab.settle(timeout=args.timeout):
+                raise LabError(f"routers did not converge; see {out}/")
+            # alternate the conditions, as in latency()
+            for run, pct in itertools.product(range(1, args.runs + 1), args.loss):
+                if table.has(loss_pct=pct, run=run):
+                    continue
+                netem(pct, 0, CONTROL_PORT)
+                name = f"{out}/goodput-{pct}-{run}.csv"
+                log = lab.run("host-a", ["endpoints/sender.py", "--config", lab.config, "--send-file",
+                                         data, "--timeout", "0.5", "--csv", name], timeout=600)
+                if not (ROOT / name).exists():
+                    raise LabError(f"transfer failed:\n{log}")
+                with open(ROOT / name, newline="") as f:
+                    row = next(csv.DictReader(f))
+                table.add([{"loss_pct": pct, "run": run, **row}])
+                print(f"run={run} loss={pct}%: {float(row['goodput_kBps']):.1f} kB/s, "
+                      f"delivery ratio {float(row['delivery_ratio']):.3f}, SHA ok {row['sha_ok']}", flush=True)
+    finally:
+        docker_down(args)
+
+
 def docker_down(args):
     if args.keep_up:
         print(f"lab left running; stop it with: {' '.join(COMPOSE)} down")
@@ -219,7 +256,7 @@ def docker_down(args):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="NextHop experiments",
                                  formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    ap.add_argument("experiment", choices=["scaling", "loss", "latency"])
+    ap.add_argument("experiment", choices=["scaling", "loss", "latency", "goodput"])
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--sizes", type=int, nargs="+", default=[8, 16, 32, 64])
     ap.add_argument("--modes", nargs="+", choices=list(MODES), default=list(MODES))
@@ -228,12 +265,14 @@ def main(argv=None):
     ap.add_argument("--steady", type=float, default=10.0,
                     help="seconds; 10 covers whole LSA (5 s) and DV (2 s) periods")
     ap.add_argument("--count", type=int, default=200, help="latency: packets per run")
+    ap.add_argument("--size", type=int, default=500_000, help="goodput: file size in bytes")
     ap.add_argument("--timeout", type=float, default=90.0, help="seconds to wait for correct tables")
     ap.add_argument("--fresh", action="store_true", help="discard earlier results of this experiment")
     ap.add_argument("--keep-up", action="store_true", help="leave the Docker lab running")
     args = ap.parse_args(argv)
     try:
-        {"scaling": scaling, "loss": loss, "latency": latency}[args.experiment](args)
+        {"scaling": scaling, "loss": loss, "latency": latency,
+         "goodput": goodput}[args.experiment](args)
     except LabError as e:
         sys.exit(f"error: {e}")
 
