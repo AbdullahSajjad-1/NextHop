@@ -37,11 +37,16 @@ class LineWriter:
 class EventLog:
     def __init__(self, router_id: str, path: Optional[Path] = None):
         self.router_id = router_id
+        self.sink = None  # telemetry callback
         self.out = LineWriter(open(path, "w")) if path else None
 
     def emit(self, kind: str, **fields):
+        if not (self.out or self.sink):
+            return
+        record = {"t": time.time(), "router": self.router_id, "kind": kind, **fields}
+        if self.sink and kind != "snapshot":
+            self.sink(record)
         if self.out:
-            record = {"t": time.time(), "router": self.router_id, "kind": kind, **fields}
             self.out.add(json.dumps(record, separators=(",", ":")))
 
     def flush(self):

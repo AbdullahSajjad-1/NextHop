@@ -27,6 +27,7 @@ from common.protocol import (  # noqa: E402
     BadHMAC, MsgType, Packet, ProtocolError, Unreachable, describe, pack_packet, repack,
     unpack_packet,
 )
+from common.telemetry import TelemetryClient  # noqa: E402
 from router.distvector import DistanceVector  # noqa: E402
 from router.events import EventLog, LineWriter  # noqa: E402
 from router.linkstate import LinkState  # noqa: E402
@@ -46,7 +47,7 @@ def json_object(pkt: Packet) -> dict:
 
 class Router:
     def __init__(self, topo: Topology, rid: str, mode: str, poisoned_reverse: bool = False,
-                 state_dir: Optional[Path] = None, sock=None):
+                 state_dir: Optional[Path] = None, sock=None, telemetry: bool = False):
         if rid not in topo.routers:
             raise SystemExit(f"unknown router {rid}; config has {', '.join(topo.routers)}")
         self.topo = topo
@@ -86,6 +87,17 @@ class Router:
         self.routing = LinkState(self) if mode == "ls" else DistanceVector(self, poisoned_reverse)
 
         self.sock = sock or self.open_socket()
+
+        self.telemetry = None
+        if telemetry:
+            if not topo.monitor:
+                raise SystemExit("--telemetry needs a 'monitor' entry in the config")
+            self.telemetry = TelemetryClient(topo.monitor, self.lock, self.telemetry_state)
+            self.events.sink = self.telemetry.send
+
+    def telemetry_state(self) -> dict:
+        return {"t": time.time(), "router": self.id, "kind": "state", "up": sorted(self.up),
+                "routes": {p: [r.next_hop, r.cost] for p, r in self.routes.items()}}
 
     def open_socket(self) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -139,6 +151,8 @@ class Router:
                  f"neighbors={','.join(f'{n}({c})' for n, c in sorted(self.nbr_cost.items()))}")
         with self.lock:
             self.routing.start()
+        if self.telemetry:
+            self.telemetry.start()
         threading.Thread(target=self.timer_loop, name="timers", daemon=True).start()
         while self.running:
             try:
@@ -159,6 +173,8 @@ class Router:
         if not self.running:
             return
         self.running = False
+        if self.telemetry:
+            self.telemetry.stop()
         self.log_stats("final")
         self.log("stopped")
         self.flush()
@@ -378,6 +394,10 @@ class Router:
         self.log(f"FWD {pkt.type_name} {pkt.src_vip}->{pkt.dst_vip} ttl={out_ttl} "
                  f"match {net} -> {where}")
         self.send_raw(frame, addr, pkt.msg_type)
+        if self.telemetry:  # not written to the event file, so experiments are unaffected
+            self.telemetry.send({"t": time.time(), "router": self.id, "kind": "forward",
+                                 "type": pkt.type_name, "src": pkt.src_vip, "dst": pkt.dst_vip,
+                                 "to": route.next_hop if route.next_hop != HOST else pkt.dst_vip})
 
     def reply_error(self, pkt: Packet, msg_type: int, code: Optional[Unreachable] = None):
         """Tell the source why its packet died. Only DATA earns an error, so errors cannot
@@ -403,13 +423,15 @@ def main(argv=None):
     ap.add_argument("--poisoned-reverse", action="store_true", help="DV: advertise infinity back to the next hop")
     ap.add_argument("--state-dir", default=None,
                     help="write <node>.routes.txt and <node>.events.jsonl here")
+    ap.add_argument("--telemetry", action="store_true", help="stream events to the monitor")
     args = ap.parse_args(argv)
 
     topo = load_topology(args.config)
     state_dir = Path(args.state_dir) if args.state_dir else None
     if state_dir:
         state_dir.mkdir(parents=True, exist_ok=True)
-    router = Router(topo, args.node, args.mode, args.poisoned_reverse, state_dir)
+    router = Router(topo, args.node, args.mode, args.poisoned_reverse, state_dir,
+                    telemetry=args.telemetry)
 
     def _term(*_):
         router.stop()

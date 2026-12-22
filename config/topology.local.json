@@ -16,6 +16,7 @@
     "max_payload": 8192,
     "dv_infinity": 16
   },
+  "monitor": { "ip": "127.0.0.1", "port": 7000 },
   "machines": {
     "host-a": {
       "ip": "127.0.0.1",

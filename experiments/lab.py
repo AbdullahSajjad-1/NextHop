@@ -214,7 +214,7 @@ class DockerLab(Lab):
                     check=False)
 
 
-def netem(loss_pct: float, delay_ms: float, control_port: int, interfaces=("eth0", "eth1")) -> str:
+def netem(loss_pct: float, delay_ms: float, control_port: int, interfaces=None) -> str:
     """Impair both directions at the Linux router. netem shapes what an interface sends, so
     putting it on both interfaces hits every cross-subnet packet exactly once each way.
 
@@ -222,6 +222,12 @@ def netem(loss_pct: float, delay_ms: float, control_port: int, interfaces=("eth0
     cut command would be retried after 1 s and that second counted as slow routing.
     """
     tc = lambda *args, check=True: compose("exec", "-T", "os-router", "tc", *args, check=check)
+    if interfaces is None:
+        topo = load_topology(ROOT / "config/topology.json")
+        gateways = {m["gateway"] for m in topo.machines.values()}
+        lines = compose("exec", "-T", "os-router", "ip", "-o", "-4", "addr", "show").splitlines()
+        interfaces = [l.split()[1] for l in lines
+                      if len(l.split()) > 3 and l.split()[3].split("/")[0] in gateways]
     for dev in interfaces:
         tc("qdisc", "del", "dev", dev, "root", check=False)  # fails harmlessly when there is none
         if not (loss_pct or delay_ms):

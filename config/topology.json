@@ -16,6 +16,7 @@
     "max_payload": 8192,
     "dv_infinity": 16
   },
+  "monitor": { "ip": "10.1.7.98", "port": 7000 },
   "machines": {
     "host-a": { "ip": "10.1.7.2",  "subnet": "10.1.7.0/26",  "gateway": "10.1.7.1"  },
     "host-b": { "ip": "10.1.7.66", "subnet": "10.1.7.64/27", "gateway": "10.1.7.65" }

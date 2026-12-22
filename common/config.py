@@ -66,6 +66,7 @@ class Topology:
     links: List[Link]
     endpoints: Dict[str, EndpointCfg]
     _adj: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    monitor: Addr = None  # TCP telemetry server
 
     def neighbors(self, rid: str) -> Dict[str, int]:
         """{neighbor_id: link_cost} for router rid."""
@@ -165,10 +166,15 @@ def load_topology(path=None) -> Topology:
         seen_addrs[ep.addr] = name
         endpoints[name] = ep
 
+    monitor = None
+    if "monitor" in raw:
+        m = raw["monitor"]
+        monitor = (str(ipaddress.IPv4Address(need(m, "ip", "monitor"))), int(need(m, "port", "monitor")))
+
     return Topology(
         path=path, raw=raw, hmac_key=key.encode("utf-8"), timers=timers,
         default_ttl=int(proto.get("default_ttl", 16)),
         max_payload=int(proto.get("max_payload", 8192)),
         dv_infinity=int(proto.get("dv_infinity", 16)),
-        machines=machines, routers=routers, links=links, endpoints=endpoints, _adj=adj,
+        machines=machines, routers=routers, links=links, endpoints=endpoints, _adj=adj, monitor=monitor,
     )

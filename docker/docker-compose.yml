@@ -40,6 +40,8 @@ services:
         ipv4_address: 10.1.7.1
       subnet2:
         ipv4_address: 10.1.7.65
+      mgmt:
+        ipv4_address: 10.1.7.97
     command: ["tail", "-f", "/dev/null"]
 
   host-a:
@@ -51,7 +53,7 @@ services:
     networks:
       subnet1:
         ipv4_address: 10.1.7.2
-    command: ["sh", "-c", "ip route replace 10.1.7.64/27 via 10.1.7.1 && exec tail -f /dev/null"]
+    command: ["sh", "-c", "ip route replace 10.1.7.64/27 via 10.1.7.1 && ip route replace 10.1.7.96/28 via 10.1.7.1 && exec tail -f /dev/null"]
 
   host-b:
     <<: *node
@@ -62,9 +64,26 @@ services:
     networks:
       subnet2:
         ipv4_address: 10.1.7.66
-    command: ["sh", "-c", "ip route replace 10.1.7.0/26 via 10.1.7.65 && exec tail -f /dev/null"]
+    command: ["sh", "-c", "ip route replace 10.1.7.0/26 via 10.1.7.65 && ip route replace 10.1.7.96/28 via 10.1.7.65 && exec tail -f /dev/null"]
+
+  monitor:
+    <<: *node
+    container_name: p6-monitor
+    hostname: monitor
+    profiles: [dashboard]
+    cap_add: [NET_ADMIN]
+    depends_on: [os-router]
+    networks:
+      mgmt:
+        ipv4_address: 10.1.7.98
+    command: ["sh", "-c", "ip route replace 10.1.7.0/26 via 10.1.7.97 && ip route replace 10.1.7.64/27 via 10.1.7.97 && exec python3 -u monitor/server.py"]
 
 networks:
+  mgmt:
+    ipam:
+      config:
+        - subnet: 10.1.7.96/28
+          gateway: 10.1.7.110
   subnet1:
     ipam:
       config:
