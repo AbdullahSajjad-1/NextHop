@@ -12,4 +12,5 @@ for i in 1 2 3 4 5 6 7 8; do
   "${C[@]}" exec -d "$host" sh -c "exec python3 -u router/node.py --node R$i --telemetry --state-dir logs > logs/R$i.log 2>&1"
 done
 "${C[@]}" exec -d host-b sh -c "exec python3 -u endpoints/receiver.py > logs/receiver.log 2>&1"
+echo "Dashboard: http://localhost:8080"
 "${C[@]}" logs -f monitor

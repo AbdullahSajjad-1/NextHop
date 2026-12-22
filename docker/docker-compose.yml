@@ -73,6 +73,7 @@ services:
     profiles: [dashboard]
     cap_add: [NET_ADMIN]
     depends_on: [os-router]
+    ports: ["127.0.0.1:8080:8080"]
     networks:
       mgmt:
         ipv4_address: 10.1.7.98

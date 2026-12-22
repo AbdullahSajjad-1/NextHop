@@ -1,0 +1,98 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NextHop live network</title>
+<style>
+:root{--bg:#f3f6f9;--ink:#14213d;--lan:#e3eaf2;--link:#8a9bb0;--down:#c62839;--tree:#0a7c6e;--pkt:#f2a007}
+body{margin:0 auto;max-width:960px;padding:16px;background:var(--bg);color:var(--ink);font:15px/1.5 "Avenir Next",system-ui,sans-serif}
+h1{font-size:22px;margin:0}
+svg{width:100%;height:auto}
+.lan{fill:var(--lan)}
+.link{stroke:var(--link);stroke-width:2}
+.tree{stroke:var(--tree);stroke-width:6}
+.down{stroke:var(--down);stroke-width:3;stroke-dasharray:7 6}
+circle.node{fill:#fff;stroke:var(--ink);stroke-width:2;cursor:pointer}
+circle.root{fill:var(--tree)} text.root{fill:#fff}
+.off{opacity:.3}
+text{fill:var(--ink);text-anchor:middle;dominant-baseline:central;pointer-events:none;font-size:14px}
+.cost{paint-order:stroke;stroke:var(--bg);stroke-width:5px;font-size:13px}
+.pkt{fill:var(--pkt);stroke:var(--ink)}
+</style>
+<h1>NextHop live network</h1>
+<p>Shortest-path tree from <select id="root" aria-label="Root router"></select> (or click a router). Red dashed links are down.<br>
+<span id="status">Connecting…</span> <span id="delay"></span></p>
+<svg id="net" viewBox="0 0 900 420"></svg>
+<script>
+const POS={R1:[80,320],R2:[90,100],R3:[330,100],R4:[320,320],R5:[810,100],R6:[570,100],R7:[580,320],R8:[820,320]};
+const svg=document.getElementById('net'), sel=document.getElementById('root');
+let topo, state={}, delays=[];
+const el=(tag,attrs,text)=>{const e=document.createElementNS('http://www.w3.org/2000/svg',tag);
+  for(const k in attrs)e.setAttribute(k,attrs[k]); if(text!==undefined)e.textContent=text; return e};
+const links=el('g',{}), nodes=el('g',{}), packets=el('g',{});
+
+function setup(t){
+  topo=t; svg.replaceChildren(el('rect',{class:'lan',x:20,y:30,width:380,height:370}),
+    el('rect',{class:'lan',x:500,y:30,width:380,height:370}),
+    el('text',{x:210,y:52},'Host A, LAN-A'), el('text',{x:690,y:52},'Host B, LAN-B'), links,nodes,packets);
+  t.routers.forEach((r,i)=>{ if(!POS[r]){const a=2*Math.PI*i/t.routers.length;POS[r]=[450+200*Math.cos(a),210+170*Math.sin(a)]} });
+  const chosen=sel.value||t.routers[0];
+  sel.replaceChildren(...t.routers.map(r=>new Option(r,r))); sel.value=chosen;
+}
+// Follow each router's own next hops. Nothing is recalculated here.
+function tree(root){
+  const used=new Set();
+  for(const [dest,prefix] of Object.entries(topo.prefixes)){
+    let at=root; const seen=new Set();
+    while(at!==dest && !seen.has(at)){
+      seen.add(at);
+      const r=state[at]; if(!r||!r.connected) break;
+      const next=(r.routes[prefix]||[])[0]; if(!topo.routers.includes(next)) break;
+      used.add([at,next].sort().join('-')); at=next;
+    }
+  }
+  return used;
+}
+function draw(){
+  if(!topo)return;
+  const root=sel.value, used=tree(root);
+  links.replaceChildren(); nodes.replaceChildren();
+  for(const [a,b,cost] of topo.links){
+    const A=state[a], B=state[b], known=A&&B&&A.connected&&B.connected;
+    const up=known&&A.up.includes(b)&&B.up.includes(a);
+    const [x1,y1]=POS[a],[x2,y2]=POS[b];
+    const cls=!known?'link off':!up?'down':used.has([a,b].sort().join('-'))?'tree':'link';
+    links.append(el('line',{class:cls,x1,y1,x2,y2}), el('text',{class:'cost',x:x1+(x2-x1)*.35,y:y1+(y2-y1)*.35},cost));
+  }
+  for(const r of topo.routers){
+    const [cx,cy]=POS[r], g=el('g',{class:state[r]&&state[r].connected?'':'off'});
+    const c=el('circle',{class:'node'+(r===root?' root':''),cx,cy,r:24});
+    c.onclick=()=>{sel.value=r;draw()};
+    g.append(c,el('text',{x:cx,y:cy,class:r===root?'root':''},r)); nodes.append(g);
+  }
+}
+function move(p,wait){
+  const from=POS[p.router], to=POS[p.to]; if(!from||!to)return;
+  setTimeout(()=>{
+    const dot=el('circle',{class:'pkt',r:8}); packets.append(dot);
+    const start=performance.now();
+    (function step(now){
+      const f=Math.min(1,Math.max(0,(now-start)/350));
+      dot.setAttribute('cx',from[0]+(to[0]-from[0])*f); dot.setAttribute('cy',from[1]+(to[1]-from[1])*f);
+      f<1?requestAnimationFrame(step):dot.remove();
+    })(start);
+  },wait);
+}
+sel.onchange=draw;
+const source=new EventSource('events');
+source.onmessage=e=>{
+  const m=JSON.parse(e.data);
+  if(m.topology)setup(m.topology);
+  state=m.routers; draw();
+  m.packets.sort((a,b)=>a.t-b.t).forEach((p,i)=>move(p,i*360));
+  if(m.changed){ delays.push(Date.now()-m.changed*1000); delays=delays.slice(-50);
+    const s=[...delays].sort((a,b)=>a-b);
+    document.getElementById('delay').textContent=`Median event-to-screen delay ${s[s.length>>1].toFixed(0)} ms over ${s.length} updates.`; }
+  document.getElementById('status').textContent=`${Object.values(state).filter(r=>r.connected).length} of ${topo.routers.length} routers connected.`;
+};
+source.onerror=()=>document.getElementById('status').textContent='Monitor unreachable. Retrying…';
+</script>

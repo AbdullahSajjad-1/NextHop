@@ -17,6 +17,7 @@
     "dv_infinity": 16
   },
   "monitor": { "ip": "127.0.0.1", "port": 7000 },
+  "dashboard": { "ip": "127.0.0.1", "port": 8080 },
   "machines": {
     "host-a": {
       "ip": "127.0.0.1",
