@@ -14,7 +14,9 @@
   "protocol": {
     "default_ttl": 16,
     "max_payload": 8192,
-    "dv_infinity": 16
+    "dv_infinity": 16,
+    "rate_limit": 5000,
+    "stranger_limit": 100
   },
   "monitor": { "ip": "127.0.0.1", "port": 7000 },
   "dashboard": { "ip": "127.0.0.1", "port": 8080 },

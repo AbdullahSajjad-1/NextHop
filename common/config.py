@@ -5,7 +5,7 @@ import ipaddress
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = PROJECT_ROOT / "config" / "topology.json"
@@ -66,7 +66,9 @@ class Topology:
     links: List[Link]
     endpoints: Dict[str, EndpointCfg]
     _adj: Dict[str, Dict[str, int]] = field(default_factory=dict)
-    monitor: Addr = None  # TCP telemetry server
+    monitor: Optional[Addr] = None  # TCP telemetry server
+    rate_limit: float = 0  # frames per second accepted from one known sender; 0 is no limit
+    stranger_limit: float = 0  # the same for all unknown senders together
 
     def neighbors(self, rid: str) -> Dict[str, int]:
         """{neighbor_id: link_cost} for router rid."""
@@ -177,4 +179,5 @@ def load_topology(path=None) -> Topology:
         max_payload=int(proto.get("max_payload", 8192)),
         dv_infinity=int(proto.get("dv_infinity", 16)),
         machines=machines, routers=routers, links=links, endpoints=endpoints, _adj=adj, monitor=monitor,
+        rate_limit=float(proto.get("rate_limit", 0)), stranger_limit=float(proto.get("stranger_limit", 0)),
     )

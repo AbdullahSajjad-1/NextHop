@@ -14,9 +14,11 @@
   "protocol": {
     "default_ttl": 16,
     "max_payload": 8192,
-    "dv_infinity": 16
+    "dv_infinity": 16,
+    "rate_limit": 5000,
+    "stranger_limit": 100
   },
-  "monitor": { "ip": "10.1.7.98", "port": 7000 },
+  "monitor": { "ip": "10.1.7.98", "port": 7000, "subnet": "10.1.7.96/28", "gateway": "10.1.7.97" },
   "dashboard": { "ip": "0.0.0.0", "port": 8080 },
   "machines": {
     "host-a": { "ip": "10.1.7.2",  "subnet": "10.1.7.0/26",  "gateway": "10.1.7.1"  },

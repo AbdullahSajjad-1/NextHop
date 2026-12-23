@@ -31,6 +31,7 @@ from common.telemetry import TelemetryClient  # noqa: E402
 from router.distvector import DistanceVector  # noqa: E402
 from router.events import EventLog, LineWriter  # noqa: E402
 from router.linkstate import LinkState  # noqa: E402
+from router.ratelimit import RateLimiter  # noqa: E402
 from router.tables import HOST, LOCAL, ForwardingTable, Route  # noqa: E402
 from router.timers import Periodic  # noqa: E402
 
@@ -75,7 +76,8 @@ class Router:
 
         # {type: [messages, bytes]}; "triggered" is the part of tx caused by a change,
         # so tx minus triggered is the cost of keeping a quiet network alive.
-        self.stats = {"tx": {}, "rx": {}, "triggered": {}, "dropped": 0, "forwarded": 0}
+        self.stats = {"tx": {}, "rx": {}, "triggered": {}, "dropped": 0, "forwarded": 0,
+                      "rate_limited": 0}
         self.snapshot_due = False
         self.routes_unsaved = False
         self.flush_lock = threading.Lock()
@@ -85,6 +87,10 @@ class Router:
         self.hello_timer = Periodic(self.t["hello_interval"])
         self.stats_timer = Periodic(self.t["stats_interval"], first_in=self.t["stats_interval"])
         self.routing = LinkState(self) if mode == "ls" else DistanceVector(self, poisoned_reverse)
+
+        self.limiter = RateLimiter([*self.addr_to_router, *(e.addr for e in topo.endpoints.values())],
+                                   topo.rate_limit, topo.stranger_limit)
+        self.limit_logged = 0.0
 
         self.sock = sock or self.open_socket()
 
@@ -164,10 +170,22 @@ class Router:
                     break
                 self.log(f"WARN recvfrom failed: {e}")  # e.g. ICMP port unreachable on some OSes
                 continue
+            if not self.limiter.allow(src):
+                self.on_rate_limited(src)
+                continue
             try:
                 self.handle_frame(frame, src)
             except Exception as e:  # last line of defence: log, keep routing
                 self.log(f"ERROR handling frame from {src}: {type(e).__name__}: {e}")
+
+    def on_rate_limited(self, src):
+        """Count every dropped frame, but log once a second: the log must not become the flood."""
+        self.stats["rate_limited"] += 1
+        now = time.monotonic()
+        if now - self.limit_logged >= 1:
+            self.limit_logged = now
+            self.log(f"SECURITY WARNING: rate limit reached by {src[0]}:{src[1]}, "
+                     f"{self.stats['rate_limited']} frames dropped so far")
 
     def stop(self, *_):
         if not self.running:
@@ -220,7 +238,7 @@ class Router:
         tx = " ".join(f"{k}={v[0]}/{v[1]}B" for k, v in sorted(self.stats["tx"].items()))
         rx = " ".join(f"{k}={v[0]}/{v[1]}B" for k, v in sorted(self.stats["rx"].items()))
         self.log(f"STATS {label} tx[{tx}] rx[{rx}] forwarded={self.stats['forwarded']} "
-                 f"dropped={self.stats['dropped']}")
+                 f"dropped={self.stats['dropped']} rate_limited={self.stats['rate_limited']}")
 
     # -------------------------------------------------------------- receive
     def handle_frame(self, frame: bytes, src: Tuple[str, int]):
@@ -394,7 +412,9 @@ class Router:
         self.log(f"FWD {pkt.type_name} {pkt.src_vip}->{pkt.dst_vip} ttl={out_ttl} "
                  f"match {net} -> {where}")
         self.send_raw(frame, addr, pkt.msg_type)
-        if self.telemetry and len(self.telemetry.queue) < 500:  # not written to the event file, so experiments are unaffected
+        # Not written to the event file, so experiments are unaffected. Skipped when the queue
+        # is half full: a busy data plane must not push routing events out of it.
+        if self.telemetry and len(self.telemetry.queue) < 500:
             self.telemetry.send({"t": time.time(), "router": self.id, "kind": "forward",
                                  "type": pkt.type_name, "src": pkt.src_vip, "dst": pkt.dst_vip,
                                  "to": route.next_hop if route.next_hop != HOST else pkt.dst_vip})

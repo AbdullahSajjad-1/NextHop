@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import random
+import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 from common import protocol as p  # noqa: E402
 from common.config import load_topology  # noqa: E402
 from router.node import Router  # noqa: E402
+from router.ratelimit import RateLimiter  # noqa: E402
 
 T = p.MsgType
 
@@ -102,6 +105,77 @@ class TestRouterNeverCrashes(unittest.TestCase):
                "trigger": {"id": "t", "ts": 0.0}}
         r.handle_frame(p.pack_packet(T.LSA, "10.200.2.1", r.cfg.vip, lsa, r.key), r.topo.routers["R2"].addr)
         self.assertIn("R2", r.routing.lsdb)
+
+
+class TestReceiverNeverCrashes(unittest.TestCase):
+    """The real receiver process, fed by a socket that plays its gateway router R8."""
+
+    def setUp(self):
+        raw = json.loads((ROOT / "config" / "topology.local.json").read_text())
+        self.r8, free = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+        for s in (self.r8, free):
+            s.bind(("127.0.0.1", 0))
+            self.addCleanup(s.close)
+        raw["routers"]["R8"]["port"] = self.r8.getsockname()[1]
+        self.port = raw["endpoints"]["receiver"]["port"] = free.getsockname()[1]
+        free.close()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        config = Path(tmp.name, "topology.json")
+        config.write_text(json.dumps(raw))
+        self.topo = load_topology(config)
+        self.proc = subprocess.Popen(
+            [sys.executable, "-u", str(ROOT / "endpoints/receiver.py"), "--config", str(config), "--out", tmp.name],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(self.proc.stdout.close)
+        self.addCleanup(self.proc.wait)
+        self.addCleanup(self.proc.terminate)
+        self.assertIn("listening", self.proc.stdout.readline())
+
+    def test_signed_but_malformed_payloads(self):
+        inf = float("inf")
+        payloads = [b"", b"raw", b"[1]", {"sent_ts": "yesterday"}, {"sent_ts": [1]}, {"trace": 5}, {"trace": None},
+                    {"trace": [1, None]}, {"file": None}, {"file": []}, {"file": "x"}, {"file": {"id": "a"}},
+                    {"file": {"id": "a", "n": inf, "size": 1, "name": "f", "sha256": ""}},
+                    {"file": {"id": "a", "n": 1, "size": 1, "name": {}, "sha256": 5}},
+                    {"file": {"id": "a", "i": inf, "data": ""}}, {"file": {"id": "a", "i": 0, "data": 7}}]
+        sender, me = self.topo.endpoints["sender"].vip, self.topo.endpoints["receiver"].vip
+        for payload in [*payloads, {"msg": "still there?", "seq": "last"}]:
+            self.r8.sendto(p.pack_packet(T.DATA, sender, me, payload, self.topo.hmac_key), ("127.0.0.1", self.port))
+        self.r8.settimeout(5)
+        while True:  # a crash shows up here as a timeout
+            ack = p.unpack_packet(self.r8.recv(65535), self.topo.hmac_key).try_json()
+            if ack.get("ack_for") == "last":
+                break
+        self.assertIsNone(self.proc.poll())
+
+
+class TestRateLimiter(unittest.TestCase):
+    def setUp(self):
+        self.now = 0.0
+        self.limiter = RateLimiter(["R2", "R3"], rate=10, stranger_rate=2, clock=lambda: self.now)
+
+    def passed(self, frames, *senders):
+        return sum(self.limiter.allow(senders[i % len(senders)]) for i in range(frames))
+
+    def test_burst_then_steady_rate(self):
+        self.assertEqual(self.passed(50, "R2"), 10)
+        self.now = 0.5
+        self.assertEqual(self.passed(50, "R2"), 5)
+        self.now = 100  # a long silence earns one second's worth, not a hundred
+        self.assertEqual(self.passed(50, "R2"), 10)
+
+    def test_a_flood_does_not_cost_others_their_share(self):
+        self.passed(1000, "R2")
+        self.passed(1000, *(("6.6.6.6", port) for port in range(1000)))
+        self.assertEqual(self.passed(10, "R3"), 10)
+
+    def test_all_strangers_share_one_bucket(self):
+        self.assertEqual(self.passed(1000, *(("6.6.6.6", port) for port in range(1000))), 2)
+
+    def test_zero_turns_it_off(self):
+        self.limiter = RateLimiter(["R2"], rate=0, stranger_rate=0)
+        self.assertEqual(self.passed(1000, "R2", "stranger"), 1000)
 
 
 if __name__ == "__main__":
