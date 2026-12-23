@@ -61,6 +61,11 @@ be captured and inspected in Wireshark at every layer.
 - **Real multi-subnet deployment.** Routers R1 to R4 run on host A and R5 to R8
   on host B. The hosts sit on different subnets, so cross-host traffic is
   forwarded by a Linux router where tcpdump captures it.
+- **Live dashboard.** Every router streams its events over TCP to a monitor. A
+  web page shows which links are up, the shortest-path tree from any router and
+  packets moving hop by hop.
+- **File transfer.** Files cross the overlay in numbered chunks with ACKs,
+  selective repeat and a SHA-256 check, also under loss or while a link is cut.
 - **Evidence built in.** Captures are saved as `.pcapng`, a Wireshark dissector
   decodes every header field, and every router logs routing events, forwarding
   decisions and message counters.
@@ -86,7 +91,7 @@ Two layers run at the same time:
   datagrams like any other traffic.
 
 ```
- Underlay (real IP routing; development lab shown, two-MacBook layout in section 9)
+ Underlay (real IP routing; development lab shown, two-laptop layout in section 9)
  ┌───────── LAN-A 10.1.7.0/26 ───────────┐          ┌───────── LAN-B 10.1.7.64/27 ───────────┐
  │ host A  10.1.7.2                       │          │                        host B 10.1.7.66 │
  │   R1:5001 R2:5002 R3:5003 R4:5004      │  router  │      R5:5005 R6:5006 R7:5007 R8:5008    │
@@ -184,8 +189,8 @@ equal `34 + PayloadLen`; anything shorter or longer is rejected.
 | `0x01` | HELLO | router to neighbour, every 1 s | `router`, `heard` (neighbours it hears) |
 | `0x02` | LSA | router to neighbours (flooded) | `origin`, `seq`, `links {nbr: cost}`, `prefixes`, `trigger` |
 | `0x03` | DV | router to neighbours | `origin`, `vector {prefix: cost}`, `trigger` |
-| `0x04` | DATA | endpoint, forwarded by routers | `msg`, `seq`, `sent_ts`, `trace [router ids]`, optional `probe` |
-| `0x05` | ACK | receiver to sender (routed); router to controller | `ack_for`, `fwd_path`, `rx_ttl`, `one_way_ms`, `trace`; or `ctrl_ack`, `router`, `applied` |
+| `0x04` | DATA | endpoint, forwarded by routers | `msg`, `seq`, `sent_ts`, `trace [router ids]`, optional `probe`; or `file` (5.6) instead of `msg` |
+| `0x05` | ACK | receiver to sender (routed); router to controller | `ack_for`, `fwd_path`, `rx_ttl`, `one_way_ms`, `trace`; for a file `ack_for`, `trace` and at the end `complete`, `sha_ok`, `error`; or `ctrl_ack`, `router`, `applied` |
 | `0x06` | TRACE_TTL_EXCEEDED | router to source of an expired DATA packet | `router`, `router_vip`, `dst`, `ack_for`, `probe`, `trace` |
 | `0x07` | CTRL_LINK_STATE | operator tool to both ends of a link | `a`, `b`, `state` (`up` or `down`), `event_id`, `t0` |
 | `0x08` | DEST_UNREACHABLE | router to source of an undeliverable DATA packet | as `0x06`, plus `code` and `reason` |
@@ -256,10 +261,47 @@ stateDiagram-v2
 | Checksum mismatch | any receiver | `BadChecksum`: dropped, logged |
 | HMAC mismatch | any receiver | `BadHMAC`: dropped, `SECURITY WARNING` logged |
 | Unknown message type | any receiver | `BadType`: dropped, logged |
-| Signed but nonsensical payload | router | dropped, logged; router keeps running |
+| Signed but nonsensical payload | router, receiver | dropped, logged; the process keeps running |
+| Sender exceeds its rate limit | router | dropped unread, counted, `SECURITY WARNING` logged once a second |
+| File cannot be saved, or SHA-256 differs | receiver | final ACK carries `sha_ok: false` and `error` |
 | TTL reaches 0 | router | `TRACE_TTL_EXCEEDED` sent to the source |
 | No prefix covers the destination | router | `DEST_UNREACHABLE` code 0 sent to the source |
 | Unknown host on a local prefix | router | `DEST_UNREACHABLE` code 1 sent to the source |
+
+### 5.6 File transfer
+
+A file is a series of DATA messages whose payload holds a `file` object:
+
+| Message | `file` object | Answer |
+|---|---|---|
+| start | `id`, `n` (chunks), `size`, `sha256`, `name` | ACK |
+| chunk | `id`, `i` (0 to n - 1), `data` (900 bytes of the file in base64) | ACK; once all chunks are in, also `complete` and `sha_ok` |
+
+- 900 bytes become 1200 in base64. With all headers and the trace the packet stays
+  below Ethernet's 1500 bytes, so it is never fragmented.
+- The sender keeps up to 8 chunks in flight (`--window`), each with its own timer, and
+  resends only the chunk whose timer expired (**selective repeat**).
+- The receiver stores chunks in any order. A repeated chunk is ignored but ACKed again,
+  because the repeat means the first ACK was lost.
+- The receiver reports success only after the SHA-256 matches and the file is on disk.
+
+### 5.7 Telemetry (router to monitor, TCP)
+
+Each message is a **4-byte big-endian length followed by that many bytes of JSON**. TCP is
+a byte stream without message boundaries, so the length is how the end of a message is
+found. A length above 64 KiB ends the connection. Every message has `t` (the router's
+clock), `router` and `kind`:
+
+| Kind | Fields | Sent |
+|---|---|---|
+| `state` | `up [neighbours]`, `routes {prefix: [next hop, cost]}` | first on every connection, so a late or restarted monitor knows everything |
+| `neighbor` | `nbr`, `state` (`up` or `down`), `reason`, `event` | a neighbour appears or is lost |
+| `route_update` | `changes {prefix: [next hop, cost] or null}`, `event`, `convergence_ms` | the routing table changes |
+| `forward` | `type`, `src`, `dst`, `to` | a packet is forwarded (skipped when the queue is half full) |
+| `alive` | none | every 2 s; the monitor echoes it |
+
+After 6 s without a word either side closes the connection. TCP alone would keep a laptop
+that left the Wi-Fi "connected" for many minutes. The router then reconnects every second.
 
 ## 6. Routing
 
@@ -328,14 +370,14 @@ For every DATA, ACK or TRACE packet a router:
   makes the same choice (UDP port 520). Reliability is added only where it is
   needed: ACKs and retransmission for data, periodic refresh for LSAs and
   vectors.
-- **TCP for telemetry (planned, extension E1).** Routers will stream events to
-  the dashboard over TCP, because that stream must arrive complete and in
-  order. Messages on it will be length-prefixed (4-byte big-endian length, then
-  JSON), which is how the end of a message is found on a byte stream.
+- **TCP for telemetry.** Routers stream events to the monitor over TCP, because that
+  stream must arrive complete and in order (format in 5.7). A router queues events and
+  sends them from a separate thread, so a slow or dead monitor never delays routing.
 - **Concurrency.** Each router runs a receive thread and a timer thread over
   one socket, sharing state under a lock. One socket serves every neighbour, so
-  a router handles all its peers at once. The dashboard server will take one
-  thread per router connection.
+  a router handles all its peers at once. The monitor takes one thread per router
+  connection and one per open browser page; a condition variable wakes the pages when
+  something changes.
 
 ## 9. Network set-up and addressing
 
@@ -361,28 +403,67 @@ Assigned addresses: router `.1`, `.65`, `.97`; host A `10.1.7.2`; host B
   with `net.ipv4.ip_forward=1`; tcpdump captures here.
 - `host-a` on LAN-A (`10.1.7.2`) with `route 10.1.7.64/27 via 10.1.7.1`.
 - `host-b` on LAN-B (`10.1.7.66`) with `route 10.1.7.0/26 via 10.1.7.65`.
-- Docker takes the last usable address of each subnet (`.62`, `.94`) for its
+- `monitor` on MGMT (`10.1.7.98`), started only for the dashboard. The routers reach it
+  through `os-router` (`10.1.7.97`).
+- Docker takes the last usable address of each subnet (`.62`, `.94`, `.110`) for its
   own bridge; nothing in the lab uses it.
 
 `traceroute -n 10.1.7.66` from host A shows hop 1 `10.1.7.1` and hop 2
 `10.1.7.66`. This lab is also the live fallback if the two-laptop network fails.
 
-### Demo deployment (two MacBooks, planned)
+### Demo deployment (two laptops and a Linux router)
 
 ```
-             phone hotspot Wi-Fi (shared medium; gives DHCP and NAT to the Internet)
-   ┌──────────────────┬──────────────────────────────┬──────────────────┐
- MacBook A          Linux VM router (UTM, bridged)               MacBook B
- alias 10.1.7.2/26  10.1.7.1 | 10.1.7.65 | 10.1.7.97             alias 10.1.7.66/27
- R1 to R4, sender   ip_forward=1, tcpdump                       R5 to R8, receiver
- routes via .1                                                   routes via .65
+                        one LAN: an Ethernet switch, or Wi-Fi (see the warning)
+   ┌──────────────────────────────┬───────────────────────────────┐
+ MacBook A                   Linux router                        MacBook B
+ 10.1.7.2/26, 10.1.7.98/28   10.1.7.1/26, 10.1.7.65/27,          10.1.7.66/27
+ R1 to R4, sender, dashboard 10.1.7.97/28 on one interface       R5 to R8, receiver
+ route LAN-B via .1          ip_forward=1, tcpdump, tc           routes LAN-A, MGMT via .65
 ```
 
-The Linux VM routes between the subnets over one interface
-("router on a stick"). Each MacBook keeps its normal hotspot address and adds
-an alias in its NextHop subnet plus static routes to the other subnets.
+The Linux machine routes between the subnets over one interface ("router on a stick").
+Each laptop keeps its normal address and gets a second one in its NextHop subnet.
+`deploy/netsetup.py` works out every command from `config/topology.json`:
 
-**Where NAT and DHCP appear.** The phone hotspot hands out the MacBooks'
+```bash
+sudo python3 deploy/netsetup.py up router            # Linux router
+sudo python3 deploy/netsetup.py up host-a monitor    # MacBook A
+sudo python3 deploy/netsetup.py up host-b            # MacBook B
+python3 deploy/netsetup.py check host-a              # on A, then the same with host-b on B
+
+python3 deploy/run_host.py host-b                    # MacBook B: R5 to R8 and the receiver
+python3 deploy/run_host.py host-a --monitor          # MacBook A: R1 to R4, http://127.0.0.1:8080
+```
+
+Then use `python3 endpoints/sender.py ...` on MacBook A as in section 12. `Ctrl-C` stops
+the routers, `netsetup.py down ...` with the same names undoes the network set-up, and
+`--dry-run` only prints the commands. `--iface` picks the interface if the machine has several.
+
+**Warning: a VM bridged over Wi-Fi cannot be this router.** A Wi-Fi card may only use its
+own MAC address, so the VM shares the laptop's, and VirtualBox passes an incoming packet
+to the VM only if its destination IP is the VM's own
+([manual, bridged networking](https://www.virtualbox.org/manual/ch06.html)). Packets to be
+*forwarded* carry the other laptop's IP and never reach the VM. Set-ups that avoid this:
+
+1. **VM on wired Ethernet:** both MacBooks on a switch (or one cable) through USB-C
+   adapters, and the VM bridged to that adapter instead of Wi-Fi.
+2. **A real Linux machine on Wi-Fi:** a third laptop or a Raspberry Pi has its own MAC
+   address, so a phone hotspot works.
+
+`netsetup.py check` tells you: the path must show the router's address in both directions.
+Also allow incoming connections for Python in the macOS firewall. For loss or delay in the
+demo, run `sudo tc qdisc add dev <interface> root netem loss 5%` on the router.
+
+**Rehearsal on one machine.** `./deploy/rehearse.sh` puts a router and two hosts on one
+virtual switch inside a container, runs the same two scripts there and checks routing,
+the dashboard, rerouting, a file transfer under loss, and the undo step.
+
+**Clocks.** `convergence_ms`, one-way latency and the dashboard's delay compare clocks. In
+the Docker lab all routers share one; two laptops can differ by tens of milliseconds, so
+measure across laptops with round trips, which need only the sender's clock.
+
+**Where NAT and DHCP appear.** The hotspot or Wi-Fi router hands out the laptops'
 primary addresses by DHCP and NATs their Internet traffic. NextHop's own
 subnets are statically addressed and routed without NAT, so source and
 destination IP addresses stay unchanged end to end. In the Docker lab, Docker
@@ -401,14 +482,24 @@ on the host, not on the lab's router.
   control payload is type-checked before it can touch the LSDB or distance
   table. A fuzz test throws thousands of random, mutated and signed-but-garbage
   frames at a live router object; none can crash it.
+- **Rate limiting.** A router accepts at most 5000 frames per second from each known
+  neighbour or endpoint, and 100 per second from all unknown senders together
+  (`rate_limit`, `stranger_limit`). The check runs before the checksum and the HMAC, which
+  cost far more, so a flood is thrown away cheaply and more of the real traffic gets through.
+  It cannot help once the network link itself is full.
+- **File names from the network.** The receiver keeps only a plain file name, so nothing
+  can be written outside its output folder, and limits the size and number of transfers.
 - **Isolation of failures.** The receive loop and the timer thread log
   unexpected errors and keep running, so one bad frame cannot take a router
   down.
 
 Threats considered: forged routing updates (route hijacking), tampering with
 data in transit, replay of old messages, malformed or oversized frames, and
-flooding a router with traffic. The first four are handled as above; per-neighbour
-rate limiting for flooding is on the roadmap.
+flooding a router with traffic. All five are handled as above. Known limits: payloads are
+signed but not encrypted, a sender that fakes a neighbour's address uses up that
+neighbour's rate limit, and telemetry is validated but not authenticated. A fake telemetry
+connection could draw a wrong picture but cannot change routing, because the monitor never
+sends commands. That is why it belongs on the separate MGMT subnet.
 
 ## 11. Getting started
 
@@ -423,6 +514,7 @@ git clone https://github.com/AbdullahSajjad-1/NextHop.git && cd NextHop
 MODE=dv ./scripts/run_mvp_demo.sh            # distance vector
 MODE=dv POISON=1 ./scripts/run_mvp_demo.sh   # distance vector with poisoned reverse
 ./scripts/run_count_to_infinity.sh           # count-to-infinity demo, no Docker needed
+./scripts/run_telemetry.sh                   # lab with the live dashboard on http://localhost:8080
 ```
 
 The demo prints a PASS or FAIL line per check and exits non-zero on any
@@ -454,14 +546,25 @@ S="docker compose -f docker/docker-compose.yml exec -T host-a python3 endpoints/
 $S --send "Hello NextHop"                              # one DATA packet, waits for the ACK
 $S --send "x" --count 100 --interval 0.05 --retries 0  # delivery ratio and RTT summary
 $S --traceroute                                        # TTL 1, 2, 3, ...
+$S --send-file README.md --timeout 0.5                 # arrives in received/ on host-b
 $S --break-link R3 R6                                  # cut a link
 $S --restore-link R3 R6                                # bring it back
 $S --send-tampered "evil"                              # frame with a forged HMAC
-docker compose -f docker/docker-compose.yml down
+docker compose -f docker/docker-compose.yml --profile dashboard down
+```
+
+You can cut or restore a link in one terminal while a file transfer runs in another.
+`deploy/run_host.py` starts everything that belongs on one host; without Docker, both halves
+also run on one laptop:
+
+```bash
+python3 deploy/run_host.py host-a --monitor --config config/topology.local.json   # terminal 1
+python3 deploy/run_host.py host-b --config config/topology.local.json             # terminal 2
+python3 endpoints/sender.py --config config/topology.local.json --traceroute      # terminal 3
 ```
 
 Router options: `--node`, `--config`, `--mode ls|dv`, `--poisoned-reverse`,
-`--state-dir` (writes `<node>.routes.txt` on every table change and
+`--telemetry` (stream events to the monitor), `--state-dir` (writes `<node>.routes.txt` on every table change and
 `<node>.events.jsonl`, a machine-readable record described in
 `router/events.py`). `SIGUSR1` makes a router add its counters to that record. Without
 Docker, `--config config/topology.local.json` runs everything on 127.0.0.1.
@@ -472,6 +575,7 @@ Docker, `--config config/topology.local.json` runs everything on 127.0.0.1.
 ./scripts/install_wireshark_plugin.sh   # once per laptop: Wireshark then decodes P6NET in any capture
 ./scripts/open_capture.sh               # open captures/p6_mvp.pcapng from any directory
 ./scripts/live_capture.sh               # live view of the router's traffic (lab must be running)
+python3 scripts/capture_tcp_loss.py     # captures/tcp.pcapng (set-up, tear-down) and captures/loss.pcapng
 ```
 
 - `wireshark/p6net.lua` decodes every header field. It is a UDP heuristic
@@ -482,6 +586,7 @@ Docker, `--config config/topology.local.json` runs everything on 127.0.0.1.
   the same.
 - Useful filters: `arp`, `p6net`, `p6net.type == 4` (DATA), `p6net.type == 2`
   (LSA), `icmp`.
+- `capture_tcp_loss.py` prints a filter that shows one lost packet and its resend.
 - `live_capture.sh` runs tcpdump inside the router container and streams it
   into Wireshark, so it needs no capture permissions on the Mac. Capturing on
   the Mac's own interfaces needs ChmodBPF, installed from the Wireshark disk
@@ -490,7 +595,7 @@ Docker, `--config config/topology.local.json` runs everything on 127.0.0.1.
 ## 14. Testing
 
 ```bash
-python3 -m unittest discover -s tests -t .     # 51 tests, about 10 s
+python3 -m unittest discover -s tests -t .     # 84 tests, about 15 s
 ```
 
 - `tests/test_protocol.py`: header layout and size, round trips, RFC 1071
@@ -499,13 +604,21 @@ python3 -m unittest discover -s tests -t .     # 51 tests, about 10 s
   Bellman-Ford agreeing with Dijkstra, config validation, the pcapng writer.
 - `tests/test_robustness.py`: drives a real router object with random bytes,
   mutated frames and correctly signed frames carrying nonsense, for both
-  routing modes, and checks that nothing reaches the routing state.
+  routing modes, and checks that nothing reaches the routing state. Does the same to a
+  running receiver process, and tests the rate limiter.
+- `tests/test_telemetry.py`: message framing (split, joined, too large), rejection of bad
+  messages, reconnecting after a monitor restart or silence, and the monitor's tables
+  against those of eight real router objects.
+- `tests/test_filetransfer.py`: whole transfers with lost, repeated and reordered chunks
+  and ACKs, bad counts and file names, a file that cannot be saved.
+- `tests/test_deploy.py`: the network commands for each machine, without running them.
 - `tests/test_routing.py`: whole networks of 8 to 32 real router objects joined by
   an in-memory wire. Both algorithms must reach the Floyd-Warshall costs at start,
   after a cut, after a restore and after a partition; count-to-infinity must appear
   without poisoned reverse and vanish with it; plus `DEST_UNREACHABLE`, TTL expiry,
   LSA sequence handling and the forwarding table.
-- `scripts/run_mvp_demo.sh` is the end-to-end test.
+- `scripts/run_mvp_demo.sh` is the end-to-end test; `deploy/rehearse.sh` is the one for the
+  two-laptop network.
 
 ## 15. Experiments
 
@@ -513,6 +626,8 @@ python3 -m unittest discover -s tests -t .     # 51 tests, about 10 s
 python3 experiments/run.py scaling    # M1, M2, E3: 8, 16, 32, 64 routers on this machine, no Docker
 python3 experiments/run.py loss       # M1 at 0, 5, 10% loss between the subnets (Docker)
 python3 experiments/run.py latency    # M3 at 0, 5, 10% loss and 0, 20 ms delay (Docker)
+python3 experiments/run.py goodput    # M4: a 500 kB file at 0, 5, 10% loss (Docker)
+python3 experiments/run.py dashboard  # E1: delay from a router's event to the dashboard (Docker)
 
 python3 -m venv .venv && .venv/bin/pip install -r requirements-plots.txt
 .venv/bin/python experiments/plot.py  # results/figures/*.png and results/summary.md
@@ -563,8 +678,23 @@ change on any router minus the moment of the command.
   about 0.1 ms, so nearly all of the 12 ms is the Python routers and endpoints.
   Adding 20 ms each way raises the median to about 56 ms.
 
-The latency conditions are interleaved (every condition once, then again), so a
+- **Loss cuts file goodput from 3,728 to 112 and 57 kB/s** (0, 5 and 10%), much more
+  than the lost share. The resend timer is fixed at 500 ms, while a round trip takes a few
+  milliseconds, so every lost chunk leaves its place in the window idle for that long. An
+  adaptive timeout as in TCP would recover much of it.
+  On a slow or busy laptop some round trips take longer than 500 ms, and then chunks are resent
+  that were not lost; use a longer `--timeout` there.
+- **The delivery ratio follows the loss**: 0.90 at 5% and 0.81 at 10%, again 0.95^2 and
+  0.90^2, because the chunk and its ACK each cross the lossy router. Every file arrived
+  with the right SHA-256.
+- **The dashboard is about 30 ms behind** (median; 95th percentile 67 to 116 ms). The
+  monitor collects events for 30 ms before it updates a page.
+
+The latency and goodput conditions are interleaved (every condition once, then again), so a
 slow spell of the machine cannot look like an effect of loss.
+
+`transfer.csv` was measured on Umair's laptop, all other files on Abdullah's slower one.
+Compare conditions within a file, not times between M4 and the rest.
 
 ## 16. Status and roadmap
 
@@ -577,14 +707,14 @@ slow spell of the machine cannot look like an effect of loss.
 | Link failure and recovery with convergence timing | done |
 | HMAC on every frame, input validation, fuzz tests | done |
 | Docker two-subnet lab, captures, Wireshark dissector | done |
-| VLSM plan; MGMT subnet added to the lab with the dashboard | planned |
+| VLSM plan with LAN-A, LAN-B and MGMT, all in the lab | done |
 | `DEST_UNREACHABLE` message with error codes | done |
-| E1: live dashboard of topology and shortest-path trees, fed over TCP | planned |
-| E2: file transfer across the overlay, with traceroute on TTL expiry | traceroute done; file transfer planned |
+| E1: live dashboard of topology and shortest-path trees, fed over TCP | done |
+| E2: file transfer across the overlay, with traceroute on TTL expiry | done |
 | E3: link state vs distance vector overhead and convergence as the network grows (8 to 64 routers) | done |
 | Experiment runner: CSV output, 3 runs per condition, graphs | done |
-| Two-MacBook deployment with a Linux VM router | planned |
-| Per-neighbour rate limiting | planned |
+| Two-laptop deployment with a Linux router | scripts done and rehearsed on one machine; still to be run on the real laptops |
+| Per-neighbour rate limiting | done |
 
 ## 17. Configuration reference
 
@@ -594,7 +724,9 @@ slow spell of the machine cannot look like an effect of loss.
 |---|---|
 | `security.hmac_key` | shared HMAC key, at least 8 characters |
 | `timers` | `hello_interval`, `dead_interval`, `lsa_refresh`, `lsa_max_age`, `dv_interval`, `stats_interval` (seconds) |
-| `protocol` | `default_ttl`, `max_payload`, `dv_infinity` |
+| `protocol` | `default_ttl`, `max_payload`, `dv_infinity`; `rate_limit` and `stranger_limit` in frames per second (0 or absent: no limit) |
+| `monitor` | `ip` and TCP `port` for telemetry; `subnet` and `gateway` for `deploy/netsetup.py` |
+| `dashboard` | `ip` and `port` of the web page |
 | `machines.<name>` | `ip` the routers bind to, its `subnet` and `gateway` |
 | `routers.<id>` | `machine`, UDP `port`, virtual address `vip`, owned `prefix` |
 | `links[]` | `a`, `b`, `cost` (positive integer); links are bidirectional |
@@ -611,23 +743,35 @@ config/topology.json         lab topology (Docker addresses)
 config/topology.local.json   same topology on 127.0.0.1
 common/protocol.py           wire format, checksum, HMAC, longest_prefix_match
 common/config.py             topology loader and validation
+common/telemetry.py          telemetry framing and the router's TCP client
+monitor/server.py            monitor: one thread per router, current state of the network
+monitor/web.py               serves the page and streams changes to it (Server-Sent Events)
+monitor/dashboard.html       the dashboard: links, shortest-path tree, moving packets
 router/node.py               router process: socket, HELLO, link control, forwarding, errors
 router/linkstate.py          LSAs, flooding, LSDB, SPF
 router/distvector.py         vectors, Bellman-Ford updates, poisoned reverse
 router/algorithms.py         dijkstra and bellman_ford as pure functions
 router/tables.py             routes and the longest-prefix-match forwarding table
+router/ratelimit.py          token bucket per sender
 router/timers.py             repeating timer on the monotonic clock
 router/events.py             machine-readable event record (JSON lines)
 experiments/topogen.py       topology generator and Floyd-Warshall reference
 experiments/lab.py           runs all routers locally or in Docker and follows them
-experiments/run.py           scaling, loss and latency experiments, results to CSV
+experiments/run.py           scaling, loss, latency, goodput and dashboard experiments, results to CSV
+experiments/delay_probe.py   reads the dashboard's stream and prints how old each event is
 experiments/plot.py          graphs and summary table from the CSVs
 results/                     measured data (CSV), summary.md, figures/
-endpoints/sender.py          --send, --traceroute, --break-link, --restore-link, --send-tampered
-endpoints/receiver.py        prints payload, path, TTL and latency; sends ACKs
+endpoints/sender.py          --send, --send-file, --traceroute, --break-link, --restore-link, --send-tampered
+endpoints/receiver.py        prints payload, path, TTL and latency; sends ACKs; saves files
+endpoints/filetransfer.py    chunks, selective repeat, SHA-256
+deploy/netsetup.py           addresses, routes and forwarding for the router and each laptop
+deploy/run_host.py           starts all routers and endpoints of one host
+deploy/rehearse.sh           the two-laptop network on one machine, checked end to end
 docker/Dockerfile            python:3.12-alpine with iproute2, tcpdump, iputils, bash
-docker/docker-compose.yml    os-router, host-a, host-b on LAN-A and LAN-B
+docker/docker-compose.yml    os-router, host-a, host-b and monitor on LAN-A, LAN-B and MGMT
 scripts/run_mvp_demo.sh      one-command end-to-end check
+scripts/run_telemetry.sh     the lab with the live dashboard
+scripts/capture_tcp_loss.py  captures a TCP set-up and tear-down, and a lost packet with its resend
 scripts/run_count_to_infinity.sh   distance vector with and without poisoned reverse
 scripts/pcap_merge.py        merges per-interface pcaps into one pcapng
 scripts/open_capture.sh      opens a capture in Wireshark with the dissector
@@ -637,7 +781,9 @@ wireshark/p6net.lua          Wireshark dissector for P6NET
 tests/test_protocol.py       protocol, algorithm and config tests
 tests/test_robustness.py     fuzz tests against a live router object
 tests/test_routing.py        whole-network tests over an in-memory wire
-docs/proposal/               project proposal (PDF and DOCX) and its sources
+tests/test_telemetry.py      telemetry and monitor tests
+tests/test_filetransfer.py   file transfer tests
+tests/test_deploy.py         network set-up commands
 requirements.txt             standard library only
 requirements-plots.txt       matplotlib, for experiments/plot.py only
 ```
