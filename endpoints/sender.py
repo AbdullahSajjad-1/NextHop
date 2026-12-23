@@ -4,6 +4,7 @@
     python3 endpoints/sender.py --send "Hello Mini Internet"       # DATA + wait for ACK
     python3 endpoints/sender.py --send "x" --count 50 --interval 0.1   # simple loss/RTT run
     python3 endpoints/sender.py --traceroute                        # TTL = 1, 2, ... probes
+    python3 endpoints/sender.py --send-file photo.jpg               # chunks, ACKs, SHA-256
     python3 endpoints/sender.py --break-link R3 R6                  # CTRL_LINK_STATE down
     python3 endpoints/sender.py --restore-link R3 R6                # CTRL_LINK_STATE up
     python3 endpoints/sender.py --send-tampered "evil"              # frame with a forged HMAC
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import socket
 import statistics
 import sys
@@ -29,7 +31,7 @@ from common.protocol import (  # noqa: E402
 
 
 class Sender:
-    def __init__(self, topo, name: str, dst_vip: str):
+    def __init__(self, topo, name: str, dst_vip: str, control: bool = False):
         self.topo = topo
         self.me = topo.endpoints[name]
         self.gateway_id = self.me.router
@@ -37,8 +39,17 @@ class Sender:
         self.dst = dst_vip
         self.key = topo.hmac_key
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(self.me.addr)
+        # No SO_REUSEADDR: on Linux a second sender could then share the port and take the ACKs.
+        try:
+            self.sock.bind(self.me.addr)
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE:
+                raise SystemExit(f"cannot use {self.me.ip}: {e.strerror}")
+            if not control:
+                raise SystemExit(f"{self.me.ip}:{self.me.port} is in use: is another sender still running?")
+            # Routers answer a control command directly, so it works from any port. This lets
+            # you cut a link in one terminal while a file transfer runs in another.
+            self.sock.bind((self.me.ip, 0))
 
     def frame(self, msg_type, payload, ttl=None, flags=0, key=None, dst=None):
         return pack_packet(msg_type, self.me.vip, dst or self.dst, payload, key or self.key,
@@ -62,8 +73,8 @@ class Sender:
             except ProtocolError as e:
                 print(f"  (dropped bad frame: {e.reason})")
                 continue
-            body = pkt.try_json() or {}
-            if want(pkt, body):
+            body = pkt.try_json()
+            if isinstance(body, dict) and want(pkt, body):
                 return pkt, body
 
     # ------------------------------------------------------------------ send
@@ -200,22 +211,23 @@ def main(argv=None):
     g.add_argument("--send-tampered", metavar="TEXT")
     ap.add_argument("--window", type=int, default=8, help="--send-file: chunks in flight")
     ap.add_argument("--count", type=int, default=1)
-    ap.add_argument("--interval", type=float, default=0.2)
+    ap.add_argument("--interval", type=float, default=None,
+                    help="seconds between packets (default: 0.2 for --send, none for --send-file)")
     ap.add_argument("--timeout", type=float, default=2.0)
     ap.add_argument("--retries", type=int, default=2)
-    ap.add_argument("--csv", default=None, help="--send: write one row per packet to this file")
+    ap.add_argument("--csv", default=None, help="--send: one row per packet; --send-file: one row of totals")
     ap.add_argument("--max-hops", type=int, default=None)
     args = ap.parse_args(argv)
 
     topo = load_topology(args.config)
     dst = args.dst or topo.endpoints["receiver"].vip
-    s = Sender(topo, args.name, dst)
+    s = Sender(topo, args.name, dst, control=bool(args.break_link or args.restore_link))
     if args.send is not None:
-        return s.send(args.send, args.count, args.interval, args.timeout, args.retries,
-                      args.csv)
+        return s.send(args.send, args.count, 0.2 if args.interval is None else args.interval,
+                      args.timeout, args.retries, args.csv)
     if args.send_file:
         stats = send_file(s, args.send_file, window=max(1, args.window), timeout=args.timeout,
-                          interval=args.interval if "--interval" in (argv or sys.argv) else 0.0)
+                          interval=args.interval or 0.0)
         if args.csv:
             with open(args.csv, "w", newline="") as f:
                 w = csv.DictWriter(f, list(stats))
