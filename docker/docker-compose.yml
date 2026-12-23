@@ -3,9 +3,10 @@
 #   host-a 10.1.7.2 ──subnet1 10.1.7.0/26── 10.1.7.1 [os-router] 10.1.7.65 ──subnet2 10.1.7.64/27── 10.1.7.66 host-b
 #
 # Addressing follows the VLSM plan for block 10.1.7.0/24 (Section A, Group 7):
-# subnet1 /26 for host A, subnet2 /27 for host B. Docker reserves one address
-# per network for its bridge gateway; it is the last usable address of each
-# subnet (.62 and .94) and nothing in the lab uses it.
+# subnet1 /26 for host A, subnet2 /27 for host B, mgmt /28 (10.1.7.97 on os-router)
+# for the dashboard server 10.1.7.98, which only starts with --profile dashboard.
+# Docker reserves one address per network for its bridge gateway; it is the last
+# usable address of each subnet (.62, .94 and .110) and nothing in the lab uses it.
 # The hosts' static routes send cross-subnet traffic through os-router, never
 # through the Docker bridge.
 
