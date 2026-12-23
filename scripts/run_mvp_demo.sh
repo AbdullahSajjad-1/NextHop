@@ -58,7 +58,7 @@ cleanup() {
     printf "\n%sKEEP_UP=1: lab left running. Stop it with: docker compose -f docker/docker-compose.yml down%s\n" "$Y" "$N"
   else
     printf "\n%sTearing down containers...%s\n" "$C" "$N"
-    "${COMPOSE[@]}" down --remove-orphans -t 2 >/dev/null 2>&1
+    "${COMPOSE[@]}" --profile dashboard down --remove-orphans -t 2 >/dev/null 2>&1
   fi
 }
 
@@ -81,7 +81,7 @@ export TZ="${TZ:-UTC}"
 mkdir -p logs captures
 rm -f -- "${ROOT:?}"/logs/*.log "${ROOT:?}"/logs/*.routes.txt "${ROOT:?}"/captures/p6_mvp.pcapng \
   "${ROOT:?}"/captures/os-router_*.pcap "${ROOT:?}"/captures/tcpdump_*.log
-"${COMPOSE[@]}" down --remove-orphans -t 2 >/dev/null 2>&1
+"${COMPOSE[@]}" --profile dashboard down --remove-orphans -t 2 >/dev/null 2>&1
 trap cleanup EXIT
 
 # ------------------------------------------------------------------ 1. lab up

@@ -12,12 +12,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from common.config import load_topology  # noqa: E402
-from experiments.lab import DockerLab, compose, netem  # noqa: E402
+from experiments.lab import DASHBOARD, DockerLab, compose, netem  # noqa: E402
 
 CONFIG = "config/topology.json"
 OUT = "logs/capture"
 topo = load_topology(ROOT / CONFIG)
-PROFILE = ("--profile", "dashboard")
 
 
 def router_do(*args, **kw):
@@ -54,7 +53,7 @@ def main():
     (ROOT / OUT / "test.bin").write_bytes(random.Random(1).randbytes(50_000))
     lab = DockerLab(CONFIG, "ls", OUT)
     try:
-        compose(*PROFILE, "up", "-d", "--build")
+        compose(*DASHBOARD, "up", "-d", "--build")
         time.sleep(2)
         ifs = interfaces()
 
@@ -86,7 +85,7 @@ def main():
         else:
             print("Nothing was lost this time; run the script again.")
     finally:
-        compose(*PROFILE, "down", "--remove-orphans", "-t", "2", check=False)
+        compose(*DASHBOARD, "down", "--remove-orphans", "-t", "2", check=False)
 
 
 if __name__ == "__main__":

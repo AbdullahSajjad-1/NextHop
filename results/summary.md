@@ -47,3 +47,19 @@ Checks: 81 of 81 phases ended with every table equal to Floyd-Warshall; 1 neighb
 | 5 | 20 | 538 of 600 (89.7%) | 56.13 | 56.10 | 60.99 |
 | 10 | 0 | 494 of 600 (82.3%) | 12.11 | 12.02 | 16.58 |
 | 10 | 20 | 496 of 600 (82.7%) | 56.27 | 56.08 | 60.79 |
+
+## File transfer (M4), sender to receiver
+
+| Loss % | Runs | Goodput kB/s | Resent | Delivery ratio | SHA-256 correct |
+|---|---|---|---|---|---|
+| 0 | 3 | 3,727.9 (3,425.8 to 3,905.3) | 0 (0 to 0) | 1.000 (1.000 to 1.000) | 3 of 3 |
+| 5 | 3 | 111.9 (96.6 to 120.2) | 61 (56 to 68) | 0.902 (0.891 to 0.909) | 3 of 3 |
+| 10 | 3 | 57.4 (54.1 to 60.9) | 132 (117 to 144) | 0.809 (0.795 to 0.826) | 3 of 3 |
+
+## Delay from a router's event to the dashboard (E1)
+
+| Run | Events | Median ms | p95 ms |
+|---|---|---|---|
+| 1 | 80 | 32.0 | 115.5 |
+| 2 | 80 | 29.2 | 67.4 |
+| 3 | 80 | 30.4 | 72.2 |

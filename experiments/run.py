@@ -6,6 +6,7 @@ so an interrupted experiment continues where it stopped.
     python3 experiments/run.py loss       # M1 with 0, 5, 10% loss between the subnets (Docker)
     python3 experiments/run.py latency    # M3 with loss and delay between the subnets (Docker)
     python3 experiments/run.py goodput    # M4: file transfer under loss (Docker)
+    python3 experiments/run.py dashboard  # E1: delay from a router's event to the dashboard (Docker)
     python3 experiments/plot.py           # graphs from the CSVs (needs matplotlib)
 
 One measurement of convergence and overhead:
@@ -34,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from common.config import load_topology  # noqa: E402
-from experiments.lab import COMPOSE, MODES, DockerLab, LabError, LocalLab, compose, netem  # noqa: E402
+from experiments.lab import COMPOSE, DASHBOARD, MODES, DockerLab, LabError, LocalLab, compose, netem  # noqa: E402
 from experiments.topogen import busiest_link, generate  # noqa: E402
 
 RESULTS = ROOT / "results"
@@ -246,17 +247,49 @@ def goodput(args):
         docker_down(args)
 
 
+def dashboard(args):
+    """E1: how old is an event when the dashboard's stream delivers it? The probe runs next to
+    the monitor, so it reads the same clock as the routers and no clock correction is needed.
+    The browser then only has to draw, which takes one screen refresh."""
+    table = Table(RESULTS / "dashboard.csv", ["run", "delay_ms"], ["run"], args.fresh)
+    compose(*DASHBOARD, "up", "-d", "--build")
+    out = f"{WORK}/dashboard"
+    sender = "python3 endpoints/sender.py"
+    cycle = f"{sender} --break-link R3 R6 && sleep 0.5 && {sender} --restore-link R3 R6 && sleep 1.2"
+    try:
+        with DockerLab("config/topology.json", "ls", out, ["--telemetry"]) as lab:
+            if not lab.settle(timeout=args.timeout):
+                raise LabError(f"routers did not converge; see {out}/")
+            url = f"http://127.0.0.1:{lab.topo.raw['dashboard']['port']}/events"
+            for run in range(1, args.runs + 1):
+                if table.has(run=run):
+                    continue
+                log = ROOT / out / f"delays-{run}.txt"
+                lab.spawn("monitor", ["experiments/delay_probe.py", url], f"{out}/{log.name}")
+                time.sleep(1.5)
+                compose("exec", "-T", "host-a", "sh", "-c", " && ".join([cycle] * 4))
+                compose("exec", "-T", "monitor", "pkill", "-f", "delay_probe.py")
+                delays = [float(x) for x in log.read_text().split()]
+                if len(delays) < 40:  # each cut and each restore changes several tables
+                    raise LabError(f"only {len(delays)} events reached the probe; see {log}")
+                table.add([{"run": run, "delay_ms": d} for d in delays])
+                print(f"run={run}: {len(delays)} events, median {statistics.median(delays):.1f} ms, "
+                      f"p95 {statistics.quantiles(delays, n=20)[-1]:.1f} ms", flush=True)
+    finally:
+        docker_down(args)
+
+
 def docker_down(args):
     if args.keep_up:
-        print(f"lab left running; stop it with: {' '.join(COMPOSE)} down")
+        print(f"lab left running; stop it with: {' '.join([*COMPOSE, *DASHBOARD])} down")
     else:
-        compose("down", "--remove-orphans", "-t", "2", check=False)
+        compose(*DASHBOARD, "down", "--remove-orphans", "-t", "2", check=False)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="NextHop experiments",
                                  formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    ap.add_argument("experiment", choices=["scaling", "loss", "latency", "goodput"])
+    ap.add_argument("experiment", choices=["scaling", "loss", "latency", "goodput", "dashboard"])
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--sizes", type=int, nargs="+", default=[8, 16, 32, 64])
     ap.add_argument("--modes", nargs="+", choices=list(MODES), default=list(MODES))
@@ -272,7 +305,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         {"scaling": scaling, "loss": loss, "latency": latency,
-         "goodput": goodput}[args.experiment](args)
+         "goodput": goodput, "dashboard": dashboard}[args.experiment](args)
     except LabError as e:
         sys.exit(f"error: {e}")
 

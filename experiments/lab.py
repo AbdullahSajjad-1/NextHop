@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -35,8 +35,9 @@ class Lab:
     """config and out_dir are relative to the project root, which is /app inside the containers."""
     python = "python3"
 
-    def __init__(self, config: str, mode: str, out_dir: str):
+    def __init__(self, config: str, mode: str, out_dir: str, router_args: Sequence[str] = ()):
         self.config, self.mode, self.out_dir = config, mode, out_dir
+        self.router_args = router_args
         self.topo = load_topology(ROOT / config)
         self.owner = {cfg.prefix: rid for rid, cfg in self.topo.routers.items()}
         self.offset = {rid: 0 for rid in self.topo.routers}
@@ -69,7 +70,8 @@ class Lab:
         try:
             for rid, cfg in self.topo.routers.items():
                 self.spawn(cfg.machine, ["router/node.py", "--node", rid, "--config", self.config,
-                                         "--state-dir", self.out_dir, *MODES[self.mode]],
+                                         "--state-dir", self.out_dir, *MODES[self.mode],
+                                         *self.router_args],
                            f"{self.out_dir}/{rid}.log")
         except BaseException:
             self.stop()
@@ -180,6 +182,7 @@ class LocalLab(Lab):
 
 
 COMPOSE = ["docker", "compose", "-f", "docker/docker-compose.yml"]
+DASHBOARD = ("--profile", "dashboard")  # include the monitor container
 
 
 def compose(*args, timeout: float = 600, check: bool = True) -> str:
