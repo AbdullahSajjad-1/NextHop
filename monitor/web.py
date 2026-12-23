@@ -37,14 +37,8 @@ def web_server(monitor, addr):
                 with monitor.changed:
                     monitor.changed.wait_for(lambda: monitor.version != version, timeout=1)
                     fresh = monitor.version != version
-                    fresh = monitor.version != version
-                    fresh = monitor.version != version
                     version = monitor.version
                     message = monitor.view(seen)
-                    if not fresh:
-                        message["changed"] = None
-                    if not fresh:
-                        message["changed"] = None
                     if not fresh:
                         message["changed"] = None
                     seen = monitor.sequence
