@@ -98,10 +98,12 @@ source.onmessage=e=>{
   if(m.topology)setup(m.topology);
   state=m.routers; draw();
   m.packets.sort((a,b)=>a.t-b.t).slice(0,Math.max(0,8-packets.childElementCount)).forEach((p,i)=>move(p,i*360));
-  if(m.changed&&offset!==null){ delays.push(Date.now()+offset-m.changed*1000); delays=delays.slice(-50);
+  if(m.events.length&&offset!==null){ const now=Date.now()+offset;
+    delays=delays.concat(m.events.map(t=>now-t*1000)).slice(-200);
     const s=[...delays].sort((a,b)=>a-b);
-    document.getElementById('delay').textContent=`Median event-to-screen delay ${s[s.length>>1].toFixed(0)} ms over ${s.length} updates (clock gap ${offset.toFixed(0)} ms corrected).`; }
+    document.getElementById('delay').textContent=`Median event-to-screen delay ${s[s.length>>1].toFixed(0)} ms over ${s.length} events (clock gap ${offset.toFixed(0)} ms corrected).`; }
   document.getElementById('status').textContent=`${Object.values(state).filter(r=>r.connected).length} of ${topo.routers.length} routers connected.`;
 };
-source.onerror=()=>document.getElementById('status').textContent='Monitor unreachable. Retrying…';
+// Without the monitor nothing on screen is known to be true any more, so grey it out.
+source.onerror=()=>{ state={}; draw(); document.getElementById('status').textContent='Monitor unreachable. Retrying…'; };
 </script>

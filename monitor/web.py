@@ -32,23 +32,18 @@ def web_server(monitor, addr):
             self.end_headers()
 
         def stream(self):
-            seen, version, first = monitor.sequence, -1, True
+            with monitor.changed:
+                seen = monitor.version
+                message = {**monitor.view(seen), "topology": monitor.topology()}
             while True:
-                with monitor.changed:
-                    monitor.changed.wait_for(lambda: monitor.version != version, timeout=1)
-                    fresh = monitor.version != version
-                    version = monitor.version
-                    message = monitor.view(seen)
-                    if not fresh:
-                        message["changed"] = None
-                    seen = monitor.sequence
-                if first:
-                    message["topology"] = monitor.topology()
-                    message["changed"] = None  # old news, not a delay sample
-                    first = False
                 self.wfile.write(f"data: {json.dumps(message)}\n\n".encode())
                 self.wfile.flush()
                 time.sleep(0.03)  # batch bursts
+                with monitor.changed:
+                    # Send at least once a second, so a closed page is noticed.
+                    monitor.changed.wait_for(lambda: monitor.version != seen, timeout=1)
+                    message = monitor.view(seen)
+                    seen = monitor.version
 
         def log_message(self, *args):
             pass

@@ -1,4 +1,10 @@
-"""Router-to-monitor telemetry over TCP: 4-byte big-endian length, then JSON."""
+"""Router-to-monitor telemetry over TCP: 4-byte big-endian length, then JSON.
+
+Every connection starts with a "state" message (the whole current state), then
+carries events as they happen. Every ALIVE_EVERY seconds the router sends "alive"
+and the monitor echoes it. TCP alone does not notice a laptop that leaves the
+Wi-Fi without closing its connections; SILENCE_LIMIT seconds without a word does.
+"""
 import json
 import select
 import socket
@@ -8,6 +14,8 @@ import time
 from collections import deque
 
 MAX_MESSAGE = 64 * 1024
+ALIVE_EVERY = 2.0
+SILENCE_LIMIT = 6.0
 
 
 def frame(obj):
@@ -63,11 +71,21 @@ class TelemetryClient:
             self.queue.clear()
             first = self.state()
         sock.sendall(frame(first))
+        heard = time.monotonic()
+        alive_due = heard + ALIVE_EVERY
         while self.running:
             self.wake.wait(0.2)
             self.wake.clear()
-            # The monitor never sends, so a readable socket means it closed.
-            if select.select([sock], [], [], 0)[0] and not sock.recv(1024):
-                raise ConnectionError("monitor closed the connection")
+            now = time.monotonic()
+            # The monitor only echoes "alive", so what it says does not matter, only that it does.
+            if select.select([sock], [], [], 0)[0]:
+                if not sock.recv(4096):
+                    raise ConnectionError("monitor closed the connection")
+                heard = now
+            if now - heard > SILENCE_LIMIT:
+                raise ConnectionError("monitor is silent")
+            if now >= alive_due:
+                sock.sendall(frame({"t": time.time(), "router": first["router"], "kind": "alive"}))
+                alive_due = now + ALIVE_EVERY
             while self.queue:
                 sock.sendall(frame(self.queue.popleft()))
