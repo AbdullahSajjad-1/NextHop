@@ -25,7 +25,16 @@ text{fill:var(--ink);text-anchor:middle;dominant-baseline:central;pointer-events
 <script>
 const POS={R1:[80,320],R2:[90,100],R3:[330,100],R4:[320,320],R5:[810,100],R6:[570,100],R7:[580,320],R8:[820,320]};
 const svg=document.getElementById('net'), sel=document.getElementById('root');
-let topo, state={}, delays=[];
+let topo, state={}, delays=[], offset=null;
+// Monitor clock minus browser clock, from the fastest of five round trips.
+async function syncClock(){
+  let best=Infinity;
+  for(let i=0;i<5;i++){
+    const t0=Date.now(), server=await (await fetch('time',{cache:'no-store'})).json()*1000, t1=Date.now();
+    if(t1-t0<best){best=t1-t0; offset=server-(t0+t1)/2}
+  }
+}
+syncClock(); setInterval(syncClock,10000);
 const el=(tag,attrs,text)=>{const e=document.createElementNS('http://www.w3.org/2000/svg',tag);
   for(const k in attrs)e.setAttribute(k,attrs[k]); if(text!==undefined)e.textContent=text; return e};
 const links=el('g',{}), nodes=el('g',{}), packets=el('g',{});
@@ -89,9 +98,9 @@ source.onmessage=e=>{
   if(m.topology)setup(m.topology);
   state=m.routers; draw();
   m.packets.sort((a,b)=>a.t-b.t).slice(0,Math.max(0,8-packets.childElementCount)).forEach((p,i)=>move(p,i*360));
-  if(m.changed){ delays.push(Date.now()-m.changed*1000); delays=delays.slice(-50);
+  if(m.changed&&offset!==null){ delays.push(Date.now()+offset-m.changed*1000); delays=delays.slice(-50);
     const s=[...delays].sort((a,b)=>a-b);
-    document.getElementById('delay').textContent=`Median event-to-screen delay ${s[s.length>>1].toFixed(0)} ms over ${s.length} updates.`; }
+    document.getElementById('delay').textContent=`Median event-to-screen delay ${s[s.length>>1].toFixed(0)} ms over ${s.length} updates (clock gap ${offset.toFixed(0)} ms corrected).`; }
   document.getElementById('status').textContent=`${Object.values(state).filter(r=>r.connected).length} of ${topo.routers.length} routers connected.`;
 };
 source.onerror=()=>document.getElementById('status').textContent='Monitor unreachable. Retrying…';

@@ -13,6 +13,9 @@ def web_server(monitor, addr):
             if self.path == "/":
                 self.head("text/html; charset=utf-8")
                 self.wfile.write(PAGE.read_bytes())
+            elif self.path == "/time":  # lets the browser correct for clock differences
+                self.head("application/json")
+                self.wfile.write(json.dumps(time.time()).encode())
             elif self.path == "/events":
                 self.head("text/event-stream")
                 try:
@@ -33,8 +36,17 @@ def web_server(monitor, addr):
             while True:
                 with monitor.changed:
                     monitor.changed.wait_for(lambda: monitor.version != version, timeout=1)
+                    fresh = monitor.version != version
+                    fresh = monitor.version != version
+                    fresh = monitor.version != version
                     version = monitor.version
                     message = monitor.view(seen)
+                    if not fresh:
+                        message["changed"] = None
+                    if not fresh:
+                        message["changed"] = None
+                    if not fresh:
+                        message["changed"] = None
                     seen = monitor.sequence
                 if first:
                     message["topology"] = monitor.topology()
