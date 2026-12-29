@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Turn a machine into one part of the two-laptop network: the Linux router or a host.
+"""Turn a machine into one part of the two-laptop network: the router or a host.
 
-    sudo python3 deploy/netsetup.py up router            # Linux machine or VM
-    sudo python3 deploy/netsetup.py up host-a monitor    # MacBook A, also shows the dashboard
+    sudo python3 deploy/netsetup.py up router            # MacBook A, or any Linux machine
+    sudo python3 deploy/netsetup.py up host-a monitor    # Linux VM on MacBook A, runs the dashboard
     sudo python3 deploy/netsetup.py up host-b            # MacBook B
     python3 deploy/netsetup.py check host-a              # do packets really cross the router?
     sudo python3 deploy/netsetup.py down host-a monitor  # undo
@@ -18,6 +18,7 @@ import argparse
 import ipaddress
 import platform
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -50,8 +51,13 @@ def plan(topo, roles, system: str, iface: str):
     """[(command that sets up, command that undoes it)] for one machine. Runs nothing."""
     nets = lans(topo)
     if ROUTER in roles:
-        if len(roles) > 1 or system != "Linux":
-            raise ConfigError("the router must be a Linux machine of its own")
+        if len(roles) > 1 or system not in ("Linux", "Darwin"):
+            raise ConfigError("the router must be a macOS or Linux machine with no other role")
+        if system == "Darwin":
+            return ([(f"ifconfig {iface} alias {gateway} netmask {net.netmask}", f"ifconfig {iface} -alias {gateway}")
+                     for net, gateway, _ in nets.values()]
+                    + [("sysctl -w net.inet.ip.forwarding=1", "sysctl -w net.inet.ip.forwarding=0"),
+                       ("sysctl -w net.inet.ip.redirect=0", "sysctl -w net.inet.ip.redirect=1")])
         steps = [(f"ip addr replace {gateway}/{net.prefixlen} dev {iface}",
                   f"ip addr del {gateway}/{net.prefixlen} dev {iface}") for net, gateway, _ in nets.values()]
         steps.append(("sysctl -w net.ipv4.ip_forward=1", "sysctl -w net.ipv4.ip_forward=0"))
@@ -91,6 +97,14 @@ def default_interface(system: str) -> str:
 
 def hops(target: str) -> list:
     """The routers and host that answer on the way to target ('*' for no answer)."""
+    if not shutil.which("traceroute"):  # a fresh Ubuntu has only ping, so raise the TTL by hand
+        path = []
+        while len(path) < 4 and target not in path:
+            out = subprocess.run(["ping", "-n", "-c", "1", "-W", "2", "-t", str(len(path) + 1), target],
+                                 capture_output=True, text=True).stdout
+            found = re.search(r"from (\d+(?:\.\d+){3})", out, re.I)
+            path.append(found.group(1) if found else "*")
+        return path
     out = subprocess.run(["traceroute", "-n", "-q", "1", "-w", "2", "-m", "4", target],
                          capture_output=True, text=True).stdout
     return re.findall(r"^\s*\d+\s+(\S+)", out, re.M)
@@ -107,13 +121,14 @@ def check(topo, role: str) -> bool:
             continue
         target = nets[other][2]
         path = hops(target)
-        good = path == [gateway, target]
+        # The router may answer with any of its addresses; what matters is that it is on the way.
+        good = len(path) == 2 and path[0] != "*" and path[1] == target
         ok &= good
         print(f"{'PASS' if good else 'FAIL'}  {role} -> {other}: {' -> '.join(path) or 'no answer'}"
               f"   (expected {gateway} -> {target})")
     if not ok:
         print("If the router's address is missing from the path, the packets are not being routed.\n"
-              "The usual cause is a VM bridged over Wi-Fi: see README section 9.")
+              "See README section 9: is the router set up, and does the Wi-Fi let clients talk to each other?")
     return ok
 
 

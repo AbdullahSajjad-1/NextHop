@@ -411,49 +411,51 @@ Assigned addresses: router `.1`, `.65`, `.97`; host A `10.1.7.2`; host B
 `traceroute -n 10.1.7.66` from host A shows hop 1 `10.1.7.1` and hop 2
 `10.1.7.66`. This lab is also the live fallback if the two-laptop network fails.
 
-### Demo deployment (two laptops and a Linux router)
+### Demo deployment (two laptops, no extra hardware)
 
 ```
-                        one LAN: an Ethernet switch, or Wi-Fi (see the warning)
+                     one Wi-Fi network: a phone hotspot or home Wi-Fi
    ┌──────────────────────────────┬───────────────────────────────┐
- MacBook A                   Linux router                        MacBook B
- 10.1.7.2/26, 10.1.7.98/28   10.1.7.1/26, 10.1.7.65/27,          10.1.7.66/27
- R1 to R4, sender, dashboard 10.1.7.97/28 on one interface       R5 to R8, receiver
- route LAN-B via .1          ip_forward=1, tcpdump, tc           routes LAN-A, MGMT via .65
+ Linux VM on MacBook A       MacBook A: the router            MacBook B
+ host-a and monitor          10.1.7.1/26, 10.1.7.65/27,       host-b
+ 10.1.7.2/26, 10.1.7.98/28   10.1.7.97/28 on one interface    10.1.7.66/27
+ R1 to R4, sender, dashboard IP forwarding on, Wireshark      R5 to R8, receiver
+ route LAN-B via .1                                           routes LAN-A, MGMT via .65
 ```
 
-The Linux machine routes between the subnets over one interface ("router on a stick").
-Each laptop keeps its normal address and gets a second one in its NextHop subnet.
-`deploy/netsetup.py` works out every command from `config/topology.json`:
+MacBook A routes between the subnets over one interface ("router on a stick"). Each machine
+keeps its normal address and gets a second one in its NextHop subnet. In VirtualBox the VM's
+network adapter is **Bridged** to Wi-Fi. `deploy/netsetup.py` works out every command from
+`config/topology.json`:
 
 ```bash
-sudo python3 deploy/netsetup.py up router            # Linux router
-sudo python3 deploy/netsetup.py up host-a monitor    # MacBook A
+sudo python3 deploy/netsetup.py up router            # MacBook A
+sudo python3 deploy/netsetup.py up host-a monitor    # VM
 sudo python3 deploy/netsetup.py up host-b            # MacBook B
-python3 deploy/netsetup.py check host-a              # on A, then the same with host-b on B
+python3 deploy/netsetup.py check host-a              # VM, then the same with host-b on MacBook B
 
-python3 deploy/run_host.py host-b                    # MacBook B: R5 to R8 and the receiver
-python3 deploy/run_host.py host-a --monitor          # MacBook A: R1 to R4, http://127.0.0.1:8080
+python3 deploy/run_host.py host-b                                  # MacBook B
+python3 deploy/run_host.py host-a --monitor --web-host 10.1.7.2    # VM
 ```
 
-Then use `python3 endpoints/sender.py ...` on MacBook A as in section 12. `Ctrl-C` stops
-the routers, `netsetup.py down ...` with the same names undoes the network set-up, and
-`--dry-run` only prints the commands. `--iface` picks the interface if the machine has several.
+MacBook A then shows the dashboard at `http://10.1.7.2:8080`, and `python3 endpoints/sender.py ...`
+runs in the VM as in section 12. `Ctrl-C` stops the routers, `netsetup.py down ...` with the same
+names undoes the network set-up, and `--dry-run` only prints the commands. `--iface` picks the
+interface if the machine has several.
 
-**Warning: a VM bridged over Wi-Fi cannot be this router.** A Wi-Fi card may only use its
-own MAC address, so the VM shares the laptop's, and VirtualBox passes an incoming packet
-to the VM only if its destination IP is the VM's own
-([manual, bridged networking](https://www.virtualbox.org/manual/ch06.html)). Packets to be
-*forwarded* carry the other laptop's IP and never reach the VM. Set-ups that avoid this:
+**Why the VM is a host and not the router.** A Wi-Fi card may only use its own MAC address,
+so a bridged VM shares the laptop's, and VirtualBox passes an incoming packet to the VM only
+if its destination IP is the VM's own
+([manual, bridged networking](https://www.virtualbox.org/manual/ch06.html)). Packets for a
+host carry its IP and arrive; packets to be *forwarded* carry another host's IP and would
+never reach a VM acting as router. A Linux router works the same way with `up router`, but
+needs its own Wi-Fi card (a spare laptop) or a VM bridged to wired Ethernet.
 
-1. **VM on wired Ethernet:** both MacBooks on a switch (or one cable) through USB-C
-   adapters, and the VM bridged to that adapter instead of Wi-Fi.
-2. **A real Linux machine on Wi-Fi:** a third laptop or a Raspberry Pi has its own MAC
-   address, so a phone hotspot works.
-
-`netsetup.py check` tells you: the path must show the router's address in both directions.
-Also allow incoming connections for Python in the macOS firewall. For loss or delay in the
-demo, run `sudo tc qdisc add dev <interface> root netem loss 5%` on the router.
+`netsetup.py check` must show exactly one router on the way in both directions. If the machines
+cannot even ping each other's normal addresses, the Wi-Fi separates its clients, as many
+campus networks do: use a phone hotspot. Also allow incoming connections for Python in the
+macOS firewall. For loss or delay in the demo, run
+`sudo tc qdisc add dev <interface> root netem loss 5%` in the VM.
 
 **Rehearsal on one machine.** `./deploy/rehearse.sh` puts a router and two hosts on one
 virtual switch inside a container, runs the same two scripts there and checks routing,
@@ -595,7 +597,7 @@ python3 scripts/capture_tcp_loss.py     # captures/tcp.pcapng (set-up, tear-down
 ## 14. Testing
 
 ```bash
-python3 -m unittest discover -s tests -t .     # 84 tests, about 15 s
+python3 -m unittest discover -s tests -t .     # 87 tests, about 15 s
 ```
 
 - `tests/test_protocol.py`: header layout and size, round trips, RFC 1071
@@ -713,7 +715,7 @@ Compare conditions within a file, not times between M4 and the rest.
 | E2: file transfer across the overlay, with traceroute on TTL expiry | done |
 | E3: link state vs distance vector overhead and convergence as the network grows (8 to 64 routers) | done |
 | Experiment runner: CSV output, 3 runs per condition, graphs | done |
-| Two-laptop deployment with a Linux router | scripts done and rehearsed on one machine; still to be run on the real laptops |
+| Two-laptop deployment (MacBook as router, VM and MacBook as hosts) | scripts done; rehearsed on one machine with a Linux router; still to be run on the real laptops |
 | Per-neighbour rate limiting | done |
 
 ## 17. Configuration reference
