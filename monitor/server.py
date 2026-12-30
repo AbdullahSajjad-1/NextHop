@@ -5,6 +5,7 @@ import math
 import socket
 import sys
 import threading
+import time
 from collections import deque
 from pathlib import Path
 
@@ -29,15 +30,29 @@ def check_routes(routes, withdrawn_ok=False):
                     and type(route[1]) is int, "route")
 
 
+DROP_REASONS = ("forged", "ttl", "no_route", "no_host")
+
+
+def packet_details(m):
+    """The optional fields that describe a packet, checked: they end up on a web page."""
+    out = {k: m[k] for k in ("type", "src", "dst", "match", "id") if k in m}
+    require(all(isinstance(v, str) and len(v) <= 64 for v in out.values()), "packet")
+    if "ttl" in m:
+        require(type(m["ttl"]) is int and 0 <= m["ttl"] <= 255, "ttl")
+        out["ttl"] = m["ttl"]
+    return out
+
+
 class Monitor:
     def __init__(self, topo, addr=None, verbose=True):
         self.topo, self.verbose = topo, verbose
         self.lock = threading.Lock()
         self.changed = threading.Condition(self.lock)  # wakes the browser streams
         self.version = 0  # grows by one with every change; browsers ask for "what is new since"
-        self.packets = deque(maxlen=200)  # (version, forward event)
+        self.packets = deque(maxlen=200)  # (version, forward or drop event)
+        self.news = deque(maxlen=300)  # (version, routing event); a new page starts with all of them
         self.events = deque(maxlen=500)  # (version, the router's timestamp), to measure the delay
-        self.routers = {}  # id -> {conn, connected, up, routes}
+        self.routers = {}  # id -> {conn, connected, mode, up, routes}
         self.server = socket.create_server(addr or topo.monitor)
 
     def serve(self):
@@ -69,6 +84,7 @@ class Monitor:
             if rid and self.routers[rid]["conn"] is conn:
                 self.routers[rid]["connected"] = False
                 self.version += 1
+                self.news.append((self.version, {"kind": "offline", "router": rid, "t": time.time()}))
                 self.changed.notify_all()
         self.log(f"{rid or 'unknown'} disconnected")
 
@@ -79,22 +95,33 @@ class Monitor:
         require(rid in self.topo.routers and known_as in (None, rid), "router")
         require(isinstance(t, float) and math.isfinite(t), "timestamp")
         neighbors = self.topo.neighbors(rid)
+        event, details = m.get("event", ""), {}
+        require(isinstance(event, str), "event")
         if kind == "state":
+            require(m.get("mode", "ls") in ("ls", "dv"), "mode")
             require(isinstance(m["up"], list) and all(n in neighbors for n in m["up"]), "neighbor list")
             check_routes(m["routes"])
         elif kind == "neighbor":
-            require(m["nbr"] in neighbors and m["state"] in ("up", "down"), "neighbor")
+            details = {"nbr": m["nbr"], "state": m["state"], "reason": m.get("reason", "")}
+            require(m["nbr"] in neighbors and m["state"] in ("up", "down")
+                    and isinstance(details["reason"], str), "neighbor")
         elif kind == "route_update":
             check_routes(m["changes"], withdrawn_ok=True)
+            details = {"ms": m.get("convergence_ms", 0.0), "changes": len(m["changes"])}
+            require(isinstance(details["ms"], float) and math.isfinite(details["ms"]), "convergence time")
         elif kind == "forward":
             require(isinstance(m["to"], str), "next hop")
+            details = {"to": m["to"], **packet_details(m)}
+        elif kind == "drop":
+            require(m["reason"] in DROP_REASONS, "drop reason")
+            details = {"reason": m["reason"], **packet_details(m)}
         else:
             require(kind == "alive", "kind")
 
         with self.lock:
             if kind == "state":
-                self.routers[rid] = {"conn": conn, "connected": True, "up": set(m["up"]),
-                                     "routes": dict(m["routes"])}
+                self.routers[rid] = {"conn": conn, "connected": True, "mode": m.get("mode", "ls"),
+                                     "up": set(m["up"]), "routes": dict(m["routes"])}
             r = self.routers.get(rid)
             require(r and r["conn"] is conn, "order: a connection must start with its state")
             if kind == "alive":
@@ -108,27 +135,40 @@ class Monitor:
                     else:
                         r["routes"][prefix] = route
             self.version += 1
-            if kind == "forward":
-                self.packets.append((self.version, {"router": rid, "to": m["to"], "t": t}))
+            record = (self.version, {"kind": kind, "router": rid, "t": t, **details})
+            if kind in ("forward", "drop"):
+                self.packets.append(record)
+            else:
+                record[1]["event"] = event
+                self.news.append(record)
             if kind != "state":
                 self.events.append((self.version, t))
             self.changed.notify_all()
-        if kind != "forward":
+        if kind not in ("forward", "drop"):
             detail = {k: v for k, v in m.items() if k not in ("router", "kind", "t", "routes", "changes")}
             self.log(f"{rid} {kind} {detail}")
         return rid
 
     def view(self, since):
         """What the browser draws. The caller holds the lock."""
-        return {"routers": {rid: {"connected": r["connected"], "up": sorted(r["up"]), "routes": dict(r["routes"])}
-                            for rid, r in self.routers.items()},
+        return {"routers": {rid: {"connected": r["connected"], "mode": r["mode"], "up": sorted(r["up"]),
+                                  "routes": dict(r["routes"])} for rid, r in self.routers.items()},
+                "news": [n for version, n in self.news if version > since],
                 "packets": [p for version, p in self.packets if version > since],
                 "events": [t for version, t in self.events if version > since]}
 
     def topology(self):
-        return {"routers": list(self.topo.routers),
-                "links": [[l.a, l.b, l.cost] for l in self.topo.links],
-                "prefixes": {rid: r.prefix for rid, r in self.topo.routers.items()}}
+        """What never changes: sent once, at the start of a page."""
+        topo = self.topo
+        return {"routers": list(topo.routers),
+                "links": [[l.a, l.b, l.cost] for l in topo.links],
+                "prefixes": {rid: r.prefix for rid, r in topo.routers.items()},
+                "vips": {rid: r.vip for rid, r in topo.routers.items()},
+                "machines": {name: {"subnet": m.get("subnet", ""), "gateway": m.get("gateway", ""),
+                                    "routers": [rid for rid, r in topo.routers.items() if r.machine == name]}
+                             for name, m in topo.machines.items()},
+                "endpoints": {name: {"vip": e.vip, "router": e.router} for name, e in topo.endpoints.items()},
+                "dead_interval": topo.timers["dead_interval"]}
 
     def log(self, text):
         if self.verbose:

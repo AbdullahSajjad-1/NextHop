@@ -46,6 +46,15 @@ def json_object(pkt: Packet) -> dict:
     return body
 
 
+def packet_id(body) -> str:
+    """The name the sender gave this packet. Its ACK or error reply carries the same one."""
+    if not isinstance(body, dict):
+        return ""
+    if body.get("probe") is not None:
+        return f"probe-{body['probe']}"[:40]
+    return str(body.get("seq") or body.get("ack_for") or "")[:40]
+
+
 class Router:
     def __init__(self, topo: Topology, rid: str, mode: str, poisoned_reverse: bool = False,
                  state_dir: Optional[Path] = None, sock=None, telemetry: bool = False):
@@ -102,8 +111,20 @@ class Router:
             self.events.sink = self.telemetry.send
 
     def telemetry_state(self) -> dict:
-        return {"t": time.time(), "router": self.id, "kind": "state", "up": sorted(self.up),
+        return {"t": time.time(), "router": self.id, "kind": "state", "mode": self.mode, "up": sorted(self.up),
                 "routes": {p: [r.next_hop, r.cost] for p, r in self.routes.items()}}
+
+    def tell(self, kind: str, src: str, dst: str, **fields):
+        """Report what happened to one packet, for the dashboard only. Not written to the event
+        file, so experiments are unaffected. Skipped when the queue is half full: a busy data
+        plane must not push routing events out of it."""
+        if self.telemetry and len(self.telemetry.queue) < 500:
+            self.telemetry.send({"t": time.time(), "router": self.id, "kind": kind,
+                                 "src": src, "dst": dst, **fields})
+
+    def tell_drop(self, pkt: Packet, reason: str, body=None):
+        self.tell("drop", pkt.src_vip, pkt.dst_vip, reason=reason, type=pkt.type_name,
+                  id=packet_id(body), ttl=pkt.ttl)
 
     def open_socket(self) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -249,6 +270,7 @@ class Router:
             self.stats["dropped"] += 1
             self.log(f"SECURITY WARNING: dropped frame from {src[0]}:{src[1]}: {e.reason} "
                      f"(claims type=0x{h.get('msg_type', 0):02x} {h.get('src_vip')}->{h.get('dst_vip')})")
+            self.tell("drop", h["src_vip"], h["dst_vip"], reason="forged")
             return
         except ProtocolError as e:
             self.stats["dropped"] += 1
@@ -386,15 +408,17 @@ class Router:
         if ttl <= 0:
             self.stats["dropped"] += 1
             self.log(f"TTL expired: {describe(pkt)} from {from_router or src}")
+            self.tell_drop(pkt, "ttl", body)
             self.reply_error(pkt, MsgType.TRACE_TTL_EXCEEDED)
             return
-        self.forward(pkt, repack(pkt, self.key, ttl=ttl, payload=body if traced else None), ttl)
+        self.forward(pkt, repack(pkt, self.key, ttl=ttl, payload=body if traced else None), ttl, body)
 
-    def forward(self, pkt: Packet, frame: bytes, out_ttl: int):
+    def forward(self, pkt: Packet, frame: bytes, out_ttl: int, body=None):
         match = self.fib.lookup(pkt.dst_vip)
         if match is None:
             self.stats["dropped"] += 1
             self.log(f"NO ROUTE to {pkt.dst_vip}: dropped {describe(pkt)}")
+            self.tell_drop(pkt, "no_route", body)
             self.reply_error(pkt, MsgType.DEST_UNREACHABLE, Unreachable.NO_ROUTE)
             return
         net, route = match
@@ -402,6 +426,7 @@ class Router:
             self.stats["dropped"] += 1
             if pkt.dst_vip != self.cfg.vip:
                 self.log(f"HOST UNREACHABLE {pkt.dst_vip} in {net}: dropped {describe(pkt)}")
+                self.tell_drop(pkt, "no_host", body)
                 self.reply_error(pkt, MsgType.DEST_UNREACHABLE, Unreachable.NO_SUCH_HOST)
             return
         if route.next_hop == HOST:
@@ -412,12 +437,10 @@ class Router:
         self.log(f"FWD {pkt.type_name} {pkt.src_vip}->{pkt.dst_vip} ttl={out_ttl} "
                  f"match {net} -> {where}")
         self.send_raw(frame, addr, pkt.msg_type)
-        # Not written to the event file, so experiments are unaffected. Skipped when the queue
-        # is half full: a busy data plane must not push routing events out of it.
-        if self.telemetry and len(self.telemetry.queue) < 500:
-            self.telemetry.send({"t": time.time(), "router": self.id, "kind": "forward",
-                                 "type": pkt.type_name, "src": pkt.src_vip, "dst": pkt.dst_vip,
-                                 "to": route.next_hop if route.next_hop != HOST else pkt.dst_vip})
+        if self.telemetry:  # without a dashboard, do not even prepare the report
+            self.tell("forward", pkt.src_vip, pkt.dst_vip, type=pkt.type_name, id=packet_id(body),
+                      match=str(net), ttl=out_ttl,
+                      to=route.next_hop if route.next_hop != HOST else pkt.dst_vip)
 
     def reply_error(self, pkt: Packet, msg_type: int, code: Optional[Unreachable] = None):
         """Tell the source why its packet died. Only DATA earns an error, so errors cannot
@@ -432,7 +455,7 @@ class Router:
             reply.update(code=int(code), reason=code.text)
         frame = pack_packet(msg_type, self.cfg.vip, pkt.src_vip, reply, self.key,
                             ttl=self.topo.default_ttl, max_payload=self.topo.max_payload)
-        self.forward(unpack_packet(frame, self.key), frame, self.topo.default_ttl)
+        self.forward(unpack_packet(frame, self.key), frame, self.topo.default_ttl, reply)
 
 
 def main(argv=None):

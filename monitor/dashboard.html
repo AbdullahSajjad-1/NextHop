@@ -1,109 +1,134 @@
 <!doctype html>
+<html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NextHop live network</title>
-<style>
-:root{--bg:#f3f6f9;--ink:#14213d;--lan:#e3eaf2;--link:#8a9bb0;--down:#c62839;--tree:#0a7c6e;--pkt:#f2a007}
-body{margin:0 auto;max-width:960px;padding:16px;background:var(--bg);color:var(--ink);font:15px/1.5 "Avenir Next",system-ui,sans-serif}
-h1{font-size:22px;margin:0}
-svg{width:100%;height:auto}
-.lan{fill:var(--lan)}
-.link{stroke:var(--link);stroke-width:2}
-.tree{stroke:var(--tree);stroke-width:6}
-.down{stroke:var(--down);stroke-width:3;stroke-dasharray:7 6}
-circle.node{fill:#fff;stroke:var(--ink);stroke-width:2;cursor:pointer}
-circle.root{fill:var(--tree)} text.root{fill:#fff}
-.off{opacity:.3}
-text{fill:var(--ink);text-anchor:middle;dominant-baseline:central;pointer-events:none;font-size:14px}
-.cost{paint-order:stroke;stroke:var(--bg);stroke-width:5px;font-size:13px}
-.pkt{fill:var(--pkt);stroke:var(--ink)}
-</style>
-<h1>NextHop live network</h1>
-<p>Shortest-path tree from <select id="root" aria-label="Root router"></select> (or click a router). Red dashed links are down.<br>
-<span id="status">Connecting…</span> <span id="delay"></span></p>
-<svg id="net" viewBox="0 0 900 420"></svg>
-<script>
-const POS={R1:[80,320],R2:[90,100],R3:[330,100],R4:[320,320],R5:[810,100],R6:[570,100],R7:[580,320],R8:[820,320]};
-const svg=document.getElementById('net'), sel=document.getElementById('root');
-let topo, state={}, delays=[], offset=null;
-// Monitor clock minus browser clock, from the fastest of five round trips.
-async function syncClock(){
-  let best=Infinity;
-  for(let i=0;i<5;i++){
-    const t0=Date.now(), server=await (await fetch('time',{cache:'no-store'})).json()*1000, t1=Date.now();
-    if(t1-t0<best){best=t1-t0; offset=server-(t0+t1)/2}
-  }
-}
-syncClock(); setInterval(syncClock,10000);
-const el=(tag,attrs,text)=>{const e=document.createElementNS('http://www.w3.org/2000/svg',tag);
-  for(const k in attrs)e.setAttribute(k,attrs[k]); if(text!==undefined)e.textContent=text; return e};
-const links=el('g',{}), nodes=el('g',{}), packets=el('g',{});
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M7 23 25 9' stroke='%231f47d6' stroke-width='6'/%3E%3Ccircle cx='8' cy='22' r='5' fill='%23fff' stroke='%23131a2b' stroke-width='3'/%3E%3Ccircle cx='24' cy='10' r='5' fill='%23fff' stroke='%23131a2b' stroke-width='3'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="dashboard.css">
+<script type="module" src="dashboard.js"></script>
+</head>
+<body>
 
-function setup(t){
-  topo=t; svg.replaceChildren(el('rect',{class:'lan',x:20,y:30,width:380,height:370}),
-    el('rect',{class:'lan',x:500,y:30,width:380,height:370}),
-    el('text',{x:210,y:52},'Host A, LAN-A'), el('text',{x:690,y:52},'Host B, LAN-B'), links,nodes,packets);
-  t.routers.forEach((r,i)=>{ if(!POS[r]){const a=2*Math.PI*i/t.routers.length;POS[r]=[450+200*Math.cos(a),210+170*Math.sin(a)]} });
-  const chosen=sel.value||t.routers[0];
-  sel.replaceChildren(...t.routers.map(r=>new Option(r,r))); sel.value=chosen;
-}
-// Follow each router's own next hops. Nothing is recalculated here.
-function tree(root){
-  const used=new Set();
-  for(const [dest,prefix] of Object.entries(topo.prefixes)){
-    let at=root; const seen=new Set();
-    while(at!==dest && !seen.has(at)){
-      seen.add(at);
-      const r=state[at]; if(!r||!r.connected) break;
-      const next=(r.routes[prefix]||[])[0]; if(!topo.routers.includes(next)) break;
-      used.add([at,next].sort().join('-')); at=next;
-    }
-  }
-  return used;
-}
-function draw(){
-  if(!topo)return;
-  const root=sel.value, used=tree(root);
-  links.replaceChildren(); nodes.replaceChildren();
-  for(const [a,b,cost] of topo.links){
-    const A=state[a], B=state[b], known=A&&B&&A.connected&&B.connected;
-    const up=known&&A.up.includes(b)&&B.up.includes(a);
-    const [x1,y1]=POS[a],[x2,y2]=POS[b];
-    const cls=!known?'link off':!up?'down':used.has([a,b].sort().join('-'))?'tree':'link';
-    links.append(el('line',{class:cls,x1,y1,x2,y2}), el('text',{class:'cost',x:x1+(x2-x1)*.35,y:y1+(y2-y1)*.35},cost));
-  }
-  for(const r of topo.routers){
-    const [cx,cy]=POS[r], g=el('g',{class:state[r]&&state[r].connected?'':'off'});
-    const c=el('circle',{class:'node'+(r===root?' root':''),cx,cy,r:24});
-    c.onclick=()=>{sel.value=r;draw()};
-    g.append(c,el('text',{x:cx,y:cy,class:r===root?'root':''},r)); nodes.append(g);
-  }
-}
-function move(p,wait){
-  const from=POS[p.router], to=POS[p.to]; if(!from||!to)return;
-  setTimeout(()=>{
-    const dot=el('circle',{class:'pkt',r:8}); packets.append(dot);
-    const start=performance.now();
-    (function step(now){
-      const f=Math.min(1,Math.max(0,(now-start)/350));
-      dot.setAttribute('cx',from[0]+(to[0]-from[0])*f); dot.setAttribute('cy',from[1]+(to[1]-from[1])*f);
-      f<1?requestAnimationFrame(step):dot.remove();
-    })(start);
-  },wait);
-}
-sel.onchange=draw;
-const source=new EventSource('events');
-source.onmessage=e=>{
-  const m=JSON.parse(e.data);
-  if(m.topology)setup(m.topology);
-  state=m.routers; draw();
-  m.packets.sort((a,b)=>a.t-b.t).slice(0,Math.max(0,8-packets.childElementCount)).forEach((p,i)=>move(p,i*360));
-  if(m.events.length&&offset!==null){ const now=Date.now()+offset;
-    delays=delays.concat(m.events.map(t=>now-t*1000)).slice(-200);
-    const s=[...delays].sort((a,b)=>a-b);
-    document.getElementById('delay').textContent=`Median event-to-screen delay ${s[s.length>>1].toFixed(0)} ms over ${s.length} events (clock gap ${offset.toFixed(0)} ms corrected).`; }
-  document.getElementById('status').textContent=`${Object.values(state).filter(r=>r.connected).length} of ${topo.routers.length} routers connected.`;
-};
-// Without the monitor nothing on screen is known to be true any more, so grey it out.
-source.onerror=()=>{ state={}; draw(); document.getElementById('status').textContent='Monitor unreachable. Retrying…'; };
-</script>
+<header id="band">
+  <div class="wrap">
+    <div class="topline">
+      <strong>NextHop live network</strong>
+      <ul id="facts" aria-label="Network status"></ul>
+    </div>
+    <h1 id="headline">Connecting to the monitor</h1>
+    <form id="planner" aria-label="Choose a route" onsubmit="return false">
+      <label>From <select id="from"></select></label>
+      <button type="button" id="swap" aria-label="Swap start and destination" title="Swap start and destination">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 7h13m-4-4 4 4-4 4M17 13H4m4-4-4 4 4 4"/></svg>
+      </button>
+      <label>To <select id="to"></select></label>
+      <fieldset class="switch">
+        <legend class="sr">What to highlight</legend>
+        <label><input type="radio" name="view" value="route" checked><span>This route</span></label>
+        <label><input type="radio" name="view" value="tree"><span id="treeLabel">All routes from R1</span></label>
+      </fieldset>
+      <a id="latest" href="#activity" hidden></a>
+    </form>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="column wide">
+    <section id="mapArea" aria-label="Network map">
+      <p id="lead"></p>
+      <svg id="map" role="img" aria-label="Network map"></svg>
+      <ul class="legend">
+        <li><svg viewBox="0 0 34 12"><path class="k-route" d="M2 6h30"/></svg>Best route</li>
+        <li><svg viewBox="0 0 34 12"><path class="k-link" d="M2 6h30"/></svg>Working link, number is its cost</li>
+        <li><svg viewBox="0 0 34 12"><path class="k-down" d="M2 6h30"/></svg>Broken link</li>
+        <li><svg viewBox="0 0 14 14"><circle class="pkt data" cx="7" cy="7" r="5"/></svg>Data</li>
+        <li><svg viewBox="0 0 14 14"><path class="pkt ack" d="M7 1l6 6-6 6-6-6z"/></svg>ACK, the receipt</li>
+        <li><svg viewBox="0 0 14 14"><path class="pkt error" d="M2 2h10v10H2z"/></svg>Error reply</li>
+      </ul>
+    </section>
+
+    <section id="focus" aria-labelledby="focusTitle">
+      <div class="bar">
+        <h2 id="focusTitle">Follow one packet</h2>
+        <label class="check"><input type="checkbox" id="slow"> Slow motion</label>
+      </div>
+      <p id="focusText"></p>
+      <ol id="steps"></ol>
+    </section>
+
+    <section id="activity" aria-labelledby="activityTitle">
+      <div class="bar">
+        <h2 id="activityTitle">What just happened</h2>
+        <fieldset class="switch light">
+          <legend class="sr">Filter the log</legend>
+          <label><input type="radio" name="filter" value="all" checked><span>All</span></label>
+          <label><input type="radio" name="filter" value="routing"><span>Routing</span></label>
+          <label><input type="radio" name="filter" value="packets"><span>Packets</span></label>
+        </fieldset>
+      </div>
+      <ol id="log" data-filter="all"></ol>
+      <p id="logEmpty">Nothing yet. Run a command from "Try it" below and it shows up here.</p>
+    </section>
+  </div>
+
+  <div class="column narrow">
+    <section id="why" aria-labelledby="whyTitle">
+      <h2 id="whyTitle">Why this route?</h2>
+      <p id="whyText"></p>
+      <ol id="itinerary"></ol>
+      <h3 id="othersTitle">Compared with the other ways</h3>
+      <table id="others"><tbody></tbody></table>
+    </section>
+
+    <section id="tableArea" aria-labelledby="tableTitle">
+      <h2 id="tableTitle">Routing table</h2>
+      <p id="tableText"></p>
+      <table id="table">
+        <thead><tr><th scope="col">Destination</th><th scope="col">Next hop</th><th scope="col" class="num">Cost</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+  </div>
+</main>
+
+<section id="try" aria-labelledby="tryTitle">
+  <div class="wrap">
+    <h2 id="tryTitle">Try it</h2>
+    <p>This page only watches. Run these in a terminal, in the project folder, and look at the map.</p>
+    <ul id="commands"></ul>
+  </div>
+</section>
+
+<section id="explain" class="wrap" aria-labelledby="explainTitle">
+  <h2 id="explainTitle">What am I looking at?</h2>
+  <dl>
+    <div>
+      <dt>What is the shortest path for?</dt>
+      <dd>A router with a packet in its hands has one question: which neighbour do I give this to? The shortest path is the answer. "Shortest" means the lowest total cost, not the fewest hops. Here the costs come from <code>config/topology.json</code>; in real networks a slow line usually gets a high cost, so traffic prefers the fast ones.</dd>
+    </div>
+    <div>
+      <dt>Who works out the route?</dt>
+      <dd id="howFound"></dd>
+    </div>
+    <div>
+      <dt>Why does a table only show the next hop?</dt>
+      <dd>No router steers a packet all the way. Each one looks up the destination, hands the packet to the next hop and forgets it. The next router does the same with its own table. The route on the map is what comes out when all their tables agree.</dd>
+    </div>
+    <div>
+      <dt>What happens when a link breaks?</dt>
+      <dd id="howBroken"></dd>
+    </div>
+    <div>
+      <dt>What is TTL?</dt>
+      <dd>A counter inside every packet. It starts at 16 and each router takes 1 away. At 0 the packet is thrown away and its sender is told. Without it, a packet caught in a loop would go round for ever.</dd>
+    </div>
+    <div>
+      <dt>Is this real?</dt>
+      <dd>Yes. Every dot is a real UDP packet, reported by the routers that forwarded it. Only the speed is not: a hop takes about a millisecond, so the page replays it slowly. HELLO and routing messages also travel all the time, but they are not drawn.</dd>
+    </div>
+  </dl>
+</section>
+
+</body>
+</html>

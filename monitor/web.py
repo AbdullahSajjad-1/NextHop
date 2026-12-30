@@ -4,15 +4,22 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-PAGE = Path(__file__).with_name("dashboard.html")
+HERE = Path(__file__).parent
+FILES = {  # nothing else on disk can be asked for
+    "/": ("dashboard.html", "text/html; charset=utf-8"),
+    "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
+    "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+    "/routes.js": ("routes.js", "text/javascript; charset=utf-8"),
+}
 
 
 def web_server(monitor, addr):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path == "/":
-                self.head("text/html; charset=utf-8")
-                self.wfile.write(PAGE.read_bytes())
+            if self.path in FILES:
+                name, content_type = FILES[self.path]
+                self.head(content_type)
+                self.wfile.write((HERE / name).read_bytes())
             elif self.path == "/time":  # lets the browser correct for clock differences
                 self.head("application/json")
                 self.wfile.write(json.dumps(time.time()).encode())
@@ -34,7 +41,9 @@ def web_server(monitor, addr):
         def stream(self):
             with monitor.changed:
                 seen = monitor.version
-                message = {**monitor.view(seen), "topology": monitor.topology()}
+                # A new page gets everything: the topology, and the routing events so far.
+                message = {**monitor.view(seen), "topology": monitor.topology(),
+                           "news": [n for _, n in monitor.news]}
             while True:
                 self.wfile.write(f"data: {json.dumps(message)}\n\n".encode())
                 self.wfile.flush()

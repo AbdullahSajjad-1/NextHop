@@ -62,8 +62,10 @@ be captured and inspected in Wireshark at every layer.
   on host B. The hosts sit on different subnets, so cross-host traffic is
   forwarded by a Linux router where tcpdump captures it.
 - **Live dashboard.** Every router streams its events over TCP to a monitor. A
-  web page shows which links are up, the shortest-path tree from any router and
-  packets moving hop by hop.
+  web page shows which links are up, packets moving hop by hop, and the best route
+  or whole shortest-path tree from any router. It also explains them: the cost of
+  the route added up link by link, the other ways and why they lost, and a log of
+  every cut link, recalculation, delivery and dropped packet.
 - **File transfer.** Files cross the overlay in numbered chunks with ACKs,
   selective repeat and a SHA-256 check, also under loss or while a link is cut.
 - **Evidence built in.** Captures are saved as `.pcapng`, a Wireshark dissector
@@ -294,11 +296,16 @@ clock), `router` and `kind`:
 
 | Kind | Fields | Sent |
 |---|---|---|
-| `state` | `up [neighbours]`, `routes {prefix: [next hop, cost]}` | first on every connection, so a late or restarted monitor knows everything |
+| `state` | `mode` (`ls` or `dv`), `up [neighbours]`, `routes {prefix: [next hop, cost]}` | first on every connection, so a late or restarted monitor knows everything |
 | `neighbor` | `nbr`, `state` (`up` or `down`), `reason`, `event` | a neighbour appears or is lost |
 | `route_update` | `changes {prefix: [next hop, cost] or null}`, `event`, `convergence_ms` | the routing table changes |
-| `forward` | `type`, `src`, `dst`, `to` | a packet is forwarded (skipped when the queue is half full) |
+| `forward` | `type`, `src`, `dst`, `id`, `match` (the prefix that won), `ttl` (after this hop), `to` | a packet is forwarded (skipped when the queue is half full) |
+| `drop` | `reason` (`forged`, `ttl`, `no_route`, `no_host`), `src`, `dst`; `type`, `id`, `ttl` unless forged | a packet is thrown away (skipped like `forward`) |
 | `alive` | none | every 2 s; the monitor echoes it |
+
+`id` is the name the sender gave the packet, and its ACK carries the same one. The page uses it to
+put the reports of several routers together into one journey, ordered by TTL: hops take
+about a millisecond, so timestamps of two routers can be the wrong way round.
 
 After 6 s without a word either side closes the connection. TCP alone would keep a laptop
 that left the Wi-Fi "connected" for many minutes. The router then reconnects every second.
@@ -544,14 +551,14 @@ docker compose -f docker/docker-compose.yml exec -d host-a sh -c \
 docker compose -f docker/docker-compose.yml exec -d host-b sh -c \
   "python3 -u endpoints/receiver.py --config config/topology.json > logs/receiver.log 2>&1"
 
-S="docker compose -f docker/docker-compose.yml exec -T host-a python3 endpoints/sender.py"
-$S --send "Hello NextHop"                              # one DATA packet, waits for the ACK
-$S --send "x" --count 100 --interval 0.05 --retries 0  # delivery ratio and RTT summary
-$S --traceroute                                        # TTL 1, 2, 3, ...
-$S --send-file README.md --timeout 0.5                 # arrives in received/ on host-b
-$S --break-link R3 R6                                  # cut a link
-$S --restore-link R3 R6                                # bring it back
-$S --send-tampered "evil"                              # frame with a forged HMAC
+# send.sh runs endpoints/sender.py on host-a:
+./scripts/send.sh --send "Hello NextHop"                              # one DATA packet, waits for the ACK
+./scripts/send.sh --send "x" --count 100 --interval 0.05 --retries 0  # delivery ratio and RTT summary
+./scripts/send.sh --traceroute                                        # TTL 1, 2, 3, ...
+./scripts/send.sh --send-file README.md --timeout 0.5                 # arrives in received/ on host-b
+./scripts/send.sh --break-link R3 R6                                  # cut a link
+./scripts/send.sh --restore-link R3 R6                                # bring it back
+./scripts/send.sh --send-tampered "evil"                              # frame with a forged HMAC
 docker compose -f docker/docker-compose.yml --profile dashboard down
 ```
 
@@ -597,7 +604,7 @@ python3 scripts/capture_tcp_loss.py     # captures/tcp.pcapng (set-up, tear-down
 ## 14. Testing
 
 ```bash
-python3 -m unittest discover -s tests -t .     # 87 tests, about 15 s
+python3 -m unittest discover -s tests -t .     # 91 tests, about 17 s
 ```
 
 - `tests/test_protocol.py`: header layout and size, round trips, RFC 1071
@@ -609,8 +616,8 @@ python3 -m unittest discover -s tests -t .     # 87 tests, about 15 s
   routing modes, and checks that nothing reaches the routing state. Does the same to a
   running receiver process, and tests the rate limiter.
 - `tests/test_telemetry.py`: message framing (split, joined, too large), rejection of bad
-  messages, reconnecting after a monitor restart or silence, and the monitor's tables
-  against those of eight real router objects.
+  messages, reconnecting after a monitor restart or silence, the monitor's tables, hops and
+  drops against eight real router objects, and which files the web server hands out.
 - `tests/test_filetransfer.py`: whole transfers with lost, repeated and reordered chunks
   and ACKs, bad counts and file names, a file that cannot be saved.
 - `tests/test_deploy.py`: the network commands for each machine, without running them.
@@ -748,7 +755,10 @@ common/config.py             topology loader and validation
 common/telemetry.py          telemetry framing and the router's TCP client
 monitor/server.py            monitor: one thread per router, current state of the network
 monitor/web.py               serves the page and streams changes to it (Server-Sent Events)
-monitor/dashboard.html       the dashboard: links, shortest-path tree, moving packets
+monitor/dashboard.html       the dashboard: structure and explanations
+monitor/dashboard.css        its look
+monitor/dashboard.js         draws the map, moves packets, writes the log
+monitor/routes.js            routes, costs and alternatives, worked out from the routers' reports
 router/node.py               router process: socket, HELLO, link control, forwarding, errors
 router/linkstate.py          LSAs, flooding, LSDB, SPF
 router/distvector.py         vectors, Bellman-Ford updates, poisoned reverse
@@ -773,6 +783,7 @@ docker/Dockerfile            python:3.12-alpine with iproute2, tcpdump, iputils,
 docker/docker-compose.yml    os-router, host-a, host-b and monitor on LAN-A, LAN-B and MGMT
 scripts/run_mvp_demo.sh      one-command end-to-end check
 scripts/run_telemetry.sh     the lab with the live dashboard
+scripts/send.sh              runs endpoints/sender.py in the lab: send, trace, cut and restore links
 scripts/capture_tcp_loss.py  captures a TCP set-up and tear-down, and a lost packet with its resend
 scripts/run_count_to_infinity.sh   distance vector with and without poisoned reverse
 scripts/pcap_merge.py        merges per-interface pcaps into one pcapng
