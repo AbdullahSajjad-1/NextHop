@@ -5,9 +5,10 @@ separate operating-system process. Routers talk to their neighbours over UDP
 sockets as if each socket pair were a physical link, run real routing
 algorithms (link state with Dijkstra, distance vector with Bellman-Ford), and
 forward real data packets hop by hop using longest-prefix match. The routers
-are spread over several hosts on two IP subnets joined by a real Linux router,
-so every packet that crosses between hosts is also routed by a kernel and can
-be captured and inspected in Wireshark at every layer.
+are spread over several hosts on two IP subnets joined by a real IP router
+(Linux in the Docker lab, a MacBook on the two laptops), so every packet that
+crosses between hosts is also routed by a kernel and can be captured and
+inspected in Wireshark at every layer.
 
 | | |
 |---|---|
@@ -433,7 +434,8 @@ Assigned addresses: router `.1`, `.65`, `.97`; host A `10.1.7.2`; host B
 MacBook A routes between the subnets over one interface ("router on a stick"). Each machine
 keeps its normal address and gets a second one in its NextHop subnet. In VirtualBox the VM's
 network adapter is **Bridged** to Wi-Fi. `deploy/netsetup.py` works out every command from
-`config/topology.json`:
+`config/topology.json`. In our run on 31 December 2026, MacBook A was Umair's and MacBook B
+was Abdullah's:
 
 ```bash
 sudo python3 deploy/netsetup.py up router            # MacBook A
@@ -722,7 +724,7 @@ Compare conditions within a file, not times between M4 and the rest.
 | E2: file transfer across the overlay, with traceroute on TTL expiry | done |
 | E3: link state vs distance vector overhead and convergence as the network grows (8 to 64 routers) | done |
 | Experiment runner: CSV output, 3 runs per condition, graphs | done |
-| Two-laptop deployment (MacBook as router, VM and MacBook as hosts) | scripts done; rehearsed on one machine with a Linux router; still to be run on the real laptops |
+| Two-laptop deployment (MacBook as router, VM and MacBook as hosts) | done: run and filmed on the two laptops on 31 December 2026; also rehearsed on one machine with a Linux router |
 | Per-neighbour rate limiting | done |
 
 ## 17. Configuration reference
